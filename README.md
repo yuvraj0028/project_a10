@@ -133,17 +133,6 @@ Commands from non-authorized users are rejected.
 - **Retention:** at startup, events/notifications(except pending)/execution logs older than `A10_RETENTION_DAYS` are pruned; `ai_usage` is kept for cost accounting.
 - **Stop:** `Ctrl+C` in the supervisor terminal, or `kill $(cat logs/a10.pid)`.
 
-### Soak-test checklist
-
-- [ ] 24h run under `scripts/run-a10.sh` with no crash loops
-- [ ] Memory in `/status` health line stays < 85%
-- [ ] Battery stable on charger with protection limit; device ventilated and cool
-- [ ] Kill test: kill the node mid-tick → supervisor restarts it, no duplicate alerts
-- [ ] Reboot test: phone reboot → node returns via Termux:Boot, `/status` replies
-- [ ] Network-loss test: airplane mode ~10 min → backoff, then clean recovery
-- [ ] `/cost` grows only for genuinely new items
-- [ ] `./scripts/backup-db.sh` succeeds with integrity ok
-
 ## Project layout
 
 ```text
@@ -182,27 +171,6 @@ Design rules worth knowing:
 - AI is an enhancement, never a dependency: every path falls back to plain notifications.
 - External sources must be official APIs/feeds — no scraping protected sites; respect rate limits and source terms.
 - Dependencies stay lightweight and feature-minimal (rustls-only HTTPS, WAL SQLite, bounded payloads/queues) for 2 GB-class hardware.
-
-## Roadmap
-
-Implemented milestones:
-
-- [x] M0–M1: bootstrap, core engine/scheduler/worker model
-- [x] M2: SQLite persistence, dedupe, startup recovery
-- [x] M3: Telegram bot (polling, auth guard, commands, retrying dispatcher)
-- [x] M4: RSS monitor + rule-gated Groq analysis + usage tracking
-- [x] M5: health monitoring + GitHub release monitor
-- [x] M6: Termux supervision/boot scripts, backoff, recovery hardening
-- [x] M7: jobs monitor (official APIs only)
-- [x] M8: retention pruning, DB backups, payload caps
-
-Possible future work:
-
-- GitHub issues/PR monitoring; additional agents (weather, prices, website-change detection) via the worker trait
-- Multi-agent workflows, optional lightweight web dashboard, authenticated webhooks
-- Local (on-device) summarization alternatives to hosted AI
-
-Explicit non-goals for the initial release: local LLMs, Docker/Kubernetes, heavy databases, public/multi-user hosting, exposing an admin HTTP API publicly.
 
 ## Security
 
