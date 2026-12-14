@@ -85,6 +85,7 @@ impl Engine {
                     self.config.groq_model.clone(),
                     self.config.groq_timeout_seconds,
                     self.config.groq_max_tokens,
+                    self.config.groq_min_interval_ms,
                 ) {
                     Ok(p) => {
                         tracing::info!(model = %self.config.groq_model, "groq ai provider enabled");

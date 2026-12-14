@@ -46,6 +46,7 @@ pub struct Config {
     pub groq_model: String,
     pub groq_timeout_seconds: u64,
     pub groq_max_tokens: u32,
+    pub groq_min_interval_ms: u64,
 
     pub github_token: Option<String>,
     pub github_repos: Vec<String>,
@@ -91,6 +92,7 @@ impl Config {
             groq_model: get("GROQ_MODEL", "openai/gpt-oss-20b"),
             groq_timeout_seconds: parse("GROQ_TIMEOUT_SECONDS", 20)?,
             groq_max_tokens: parse("GROQ_MAX_TOKENS", 512)?,
+            groq_min_interval_ms: parse("GROQ_MIN_INTERVAL_MS", 6500)?,
 
             github_token: opt("GITHUB_TOKEN"),
             github_repos: parse_csv("GITHUB_REPOS"),
