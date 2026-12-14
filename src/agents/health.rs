@@ -39,6 +39,7 @@ impl Worker for HealthAgent {
             let _ = repositories::set_worker_state(&ctx.db, "health", "snapshot", &json).await;
         }
         tracing::info!(
+            node = %ctx.node_name,
             db_ok = snapshot.db_ok,
             network_ok = snapshot.network_ok,
             mem_used_percent = ?snapshot.mem_used_percent,

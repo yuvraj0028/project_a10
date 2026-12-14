@@ -1,29 +1,9 @@
+use crate::config::TelegramAuth;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
-
-#[derive(Debug, Clone, Default)]
-pub struct TelegramAuth {
-    pub user_ids: Vec<i64>,
-    pub usernames: Vec<String>,
-}
-
-impl TelegramAuth {
-    pub fn allows(&self, user_id: i64, username: Option<&str>) -> bool {
-        if self.user_ids.contains(&user_id) {
-            return true;
-        }
-        if let Some(u) = username {
-            let norm = u.trim().trim_start_matches('@').to_lowercase();
-            if !norm.is_empty() && self.usernames.iter().any(|a| a == &norm) {
-                return true;
-            }
-        }
-        false
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct TelegramNotifier {

@@ -23,13 +23,6 @@ impl Default for HealthSnapshot {
 }
 
 impl HealthSnapshot {
-    pub fn healthy(&self) -> bool {
-        self.db_ok
-            && self.network_ok
-            && self.mem_used_percent.map(|m| m < 85).unwrap_or(true)
-            && self.battery_percent.map(|b| b >= 20).unwrap_or(true)
-    }
-
     pub fn to_status_line(&self) -> String {
         let mem = self
             .mem_used_percent

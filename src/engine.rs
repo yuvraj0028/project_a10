@@ -37,18 +37,6 @@ impl Engine {
         }
     }
 
-    pub fn state(&self) -> SharedAgentState {
-        self.state.clone()
-    }
-
-    pub fn db(&self) -> DbPool {
-        self.db.clone()
-    }
-
-    pub fn shutdown_handle(&self) -> watch::Sender<bool> {
-        self.shutdown_tx.clone()
-    }
-
     fn build_workers(&self) -> Vec<Arc<dyn Worker>> {
         vec![
             Arc::new(HealthAgent {
@@ -188,11 +176,7 @@ impl Engine {
         // Telegram services (optional): command polling + notification dispatcher.
         let telegram = match &self.config.telegram_bot_token {
             Some(token) if !self.config.telegram_auth.is_empty() => {
-                let auth = crate::notifications::telegram::TelegramAuth {
-                    user_ids: self.config.telegram_auth.user_ids.clone(),
-                    usernames: self.config.telegram_auth.usernames.clone(),
-                };
-                match TelegramNotifier::new(token.clone(), auth) {
+                match TelegramNotifier::new(token.clone(), self.config.telegram_auth.clone()) {
                     Ok(tg) => Some(Arc::new(tg)),
                     Err(e) => {
                         tracing::error!(error = %e, "failed to initialize telegram notifier");

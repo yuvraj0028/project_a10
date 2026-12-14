@@ -24,8 +24,4 @@ pub trait AIProvider: Send + Sync {
             output_tokens: None,
         })
     }
-
-    fn provider_name(&self) -> &str {
-        "unknown"
-    }
 }

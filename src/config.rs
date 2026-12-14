@@ -36,7 +36,6 @@ pub struct Config {
     pub node_name: String,
     pub log_level: String,
     pub db_path: PathBuf,
-    pub tick_seconds: u64,
     pub http_timeout_seconds: u64,
     pub retention_days: u64,
 
@@ -82,7 +81,6 @@ impl Config {
             node_name: get("A10_NODE_NAME", "a10"),
             log_level: get("A10_LOG_LEVEL", "info"),
             db_path: PathBuf::from(get("A10_DB_PATH", "data/a10.db")),
-            tick_seconds: parse("A10_TICK_SECONDS", 30)?,
             http_timeout_seconds: parse("A10_HTTP_TIMEOUT_SECONDS", 20)?,
             retention_days: parse("A10_RETENTION_DAYS", 90)?,
 
@@ -186,6 +184,24 @@ fn parse_telegram_auth(key: &str) -> TelegramAuth {
         }
     }
     auth
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TelegramAuth;
+
+    #[test]
+    fn allows_by_id_or_username() {
+        let auth = TelegramAuth {
+            user_ids: vec![123],
+            usernames: vec!["someuser".to_string()],
+        };
+        assert!(auth.allows(123, None));
+        assert!(auth.allows(999, Some("SomeUser")));
+        assert!(auth.allows(999, Some("@someuser")));
+        assert!(!auth.allows(999, Some("other")));
+        assert!(!auth.allows(999, None));
+    }
 }
 
 pub fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {

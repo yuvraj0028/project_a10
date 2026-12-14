@@ -72,10 +72,6 @@ pub fn parse_groq_response(body: &Value) -> Result<AnalysisResult> {
 
 #[async_trait]
 impl AIProvider for GroqProvider {
-    fn provider_name(&self) -> &str {
-        "groq"
-    }
-
     async fn analyze(&self, input: &str) -> Result<String> {
         Ok(self.analyze_detailed(input).await?.text)
     }
