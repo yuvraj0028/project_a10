@@ -1,16 +1,95 @@
-use crate::models::event::Event;
+use crate::ai::provider::AIProvider;
+use crate::models::event::{Event, Priority};
 use crate::storage::repositories::{self, NewEvent};
 use crate::storage::sqlite::DbPool;
 use anyhow::Result;
+use std::sync::Arc;
+
+pub type SharedAiProvider = Option<Arc<dyn AIProvider>>;
+
+/// Rule gate: only spend AI calls on events worth analyzing.
+pub fn needs_ai(event: &Event, ai_enabled: bool) -> bool {
+    if !ai_enabled || event.title.trim().is_empty() {
+        return false;
+    }
+    if event.description.contains("AI Summary:") {
+        return false;
+    }
+    let desc_len = event.description.chars().count();
+    match event.source.as_str() {
+        // Articles: summarize when there is enough body to be useful.
+        "rss" => desc_len >= 80 || event.priority == Priority::High || event.priority == Priority::Critical,
+        "github" => event.priority != Priority::Low,
+        "jobs" => event.priority != Priority::Low,
+        _ => event.priority == Priority::High || event.priority == Priority::Critical,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedAnalysis {
+    pub category: Option<String>,
+    pub relevance: Option<Priority>,
+    pub summary: String,
+}
+
+pub fn parse_ai_output(text: &str) -> ParsedAnalysis {
+    let mut out = ParsedAnalysis::default();
+    let mut summary_lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if let Some(v) = lower.strip_prefix("category:") {
+            let _ = v;
+            out.category = Some(
+                trimmed["category:".len()..].trim().to_string(),
+            );
+            if out.category.as_deref() == Some("") {
+                out.category = None;
+            }
+        } else if let Some(_) = lower.strip_prefix("relevance:") {
+            let val = trimmed["relevance:".len()..].trim();
+            out.relevance = Priority::from_str_loose(val);
+        } else if let Some(_) = lower.strip_prefix("summary:") {
+            summary_lines.push(trimmed["summary:".len()..].trim().to_string());
+        } else if !trimmed.is_empty() {
+            summary_lines.push(trimmed.to_string());
+        }
+    }
+    out.summary = summary_lines.join(" ").trim().to_string();
+    if out.summary.is_empty() {
+        out.summary = text.trim().to_string();
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn build_ai_input(event: &Event) -> String {
+    let mut s = format!(
+        "Source: {}\nType: {}\nTitle: {}\n",
+        event.source, event.event_type, event.title
+    );
+    if let Some(url) = &event.url {
+        s.push_str(&format!("URL: {url}\n"));
+    }
+    s.push_str(&format!("Content:\n{}", truncate_chars(&event.description, 2000)));
+    s
+}
 
 /// Process an event:
-/// 1. validate (basic)
-/// 2. dedupe + persist (content_hash unique)
-/// 3. enqueue notification (Telegram channel) for new events
-///
-/// AI analysis is intentionally not wired yet (M4). Rule-based priority is
-/// expected to be set by the worker; we keep this conservative.
-pub async fn process_event(pool: &DbPool, event: Event) -> Result<()> {
+/// 1. validate
+/// 2. dedupe + persist (content_hash unique) — duplicates never reach AI
+/// 3. rule-gated AI analysis (summary/category/relevance), usage recorded
+/// 4. enqueue notification (Telegram channel) for new events
+pub async fn process_event(pool: &DbPool, event: Event, ai: &SharedAiProvider) -> Result<()> {
     if event.title.trim().is_empty() {
         anyhow::bail!("invalid event: empty title");
     }
@@ -35,8 +114,104 @@ pub async fn process_event(pool: &DbPool, event: Event) -> Result<()> {
         "event stored"
     );
 
-    // Default channel for MVP; M3 will consume pending notifications.
+    let mut final_description = event.description.clone();
+    let mut final_priority = event.priority.clone();
+
+    if let Some(provider) = ai {
+        if needs_ai(&event, true) {
+            let input = build_ai_input(&event);
+            match provider.analyze_detailed(&input).await {
+                Ok(result) => {
+                    let parsed = parse_ai_output(&result.text);
+                    if !parsed.summary.is_empty() {
+                        let mut enriched = format!("AI Summary: {}\n\n", parsed.summary);
+                        let mut meta: Vec<String> = Vec::new();
+                        if let Some(cat) = &parsed.category {
+                            meta.push(format!("Category: {cat}"));
+                        }
+                        if let Some(rel) = &parsed.relevance {
+                            meta.push(format!("Relevance: {}", rel.as_str()));
+                        }
+                        if !meta.is_empty() {
+                            enriched.push_str(&format!("{}\n\n", meta.join(" | ")));
+                        }
+                        enriched.push_str(&truncate_chars(&event.description, 400));
+                        final_description = enriched;
+                    }
+                    if let Some(rel) = &parsed.relevance {
+                        final_priority = rel.clone();
+                    }
+                    if let Err(e) = repositories::record_ai_usage(
+                        pool,
+                        &result.provider,
+                        &result.model,
+                        result.input_tokens,
+                        result.output_tokens,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "failed to record ai usage");
+                    }
+                    let _ = repositories::update_event_enrichment(
+                        pool,
+                        event_id,
+                        &final_description,
+                        final_priority.as_str(),
+                    )
+                    .await;
+                    tracing::info!(
+                        id = event_id,
+                        model = %result.model,
+                        input_tokens = ?result.input_tokens,
+                        output_tokens = ?result.output_tokens,
+                        priority = %final_priority.as_str(),
+                        "ai analysis complete"
+                    );
+                }
+                Err(e) => {
+                    // Fallback: deliver the plain (non-AI) notification.
+                    tracing::warn!(id = event_id, error = %e, "ai analysis failed, falling back to plain event");
+                }
+            }
+        }
+    }
+
     repositories::enqueue_notification(pool, event_id, "telegram").await?;
     repositories::mark_event_processed(pool, event_id).await?;
+    let _ = final_description; // already persisted above when AI ran
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(source: &str, desc: &str, prio: Priority) -> Event {
+        Event::new(source, "new_article", "Title", desc, prio, "hash1")
+    }
+
+    #[test]
+    fn gate_rules() {
+        assert!(!needs_ai(&ev("rss", "short", Priority::Low), true));
+        assert!(needs_ai(&ev("rss", &"x".repeat(100), Priority::Low), true));
+        assert!(needs_ai(&ev("rss", "short", Priority::High), true));
+        assert!(!needs_ai(&ev("rss", &"x".repeat(100), Priority::Low), false));
+        assert!(!needs_ai(&ev("other", "short", Priority::Low), true));
+        assert!(needs_ai(&ev("github", "d", Priority::Medium), true));
+    }
+
+    #[test]
+    fn parses_structured_output() {
+        let p = parse_ai_output("Category: Rust\nRelevance: high\nSummary: Rust 1.85 released.");
+        assert_eq!(p.category.as_deref(), Some("Rust"));
+        assert_eq!(p.relevance, Some(Priority::High));
+        assert_eq!(p.summary, "Rust 1.85 released.");
+    }
+
+    #[test]
+    fn parses_plain_output() {
+        let p = parse_ai_output("Just a summary.");
+        assert_eq!(p.summary, "Just a summary.");
+        assert_eq!(p.relevance, None);
+    }
 }

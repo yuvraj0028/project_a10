@@ -12,6 +12,7 @@ pub struct NewEvent {
     pub description: String,
     pub priority: String,
     pub content_hash: String,
+    pub url: Option<String>,
 }
 
 impl From<&Event> for NewEvent {
@@ -23,6 +24,7 @@ impl From<&Event> for NewEvent {
             description: e.description.clone(),
             priority: e.priority.as_str().to_string(),
             content_hash: e.content_hash.clone(),
+            url: e.url.clone(),
         }
     }
 }
@@ -35,14 +37,15 @@ pub struct StoredEvent {
     pub title: String,
     pub description: String,
     pub priority: String,
+    pub url: Option<String>,
 }
 
 /// Inserts event if new (by content_hash). Returns event id when inserted, None when duplicate.
 pub async fn insert_event_if_new(pool: &DbPool, event: &NewEvent) -> Result<Option<i64>> {
     let res = sqlx::query(
         r#"
-        INSERT INTO events (source, event_type, title, description, priority, content_hash)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        INSERT INTO events (source, event_type, title, description, priority, content_hash, url)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
         ON CONFLICT(content_hash) DO NOTHING
         "#,
     )
@@ -52,6 +55,7 @@ pub async fn insert_event_if_new(pool: &DbPool, event: &NewEvent) -> Result<Opti
     .bind(&event.description)
     .bind(&event.priority)
     .bind(&event.content_hash)
+    .bind(&event.url)
     .execute(pool)
     .await
     .context("failed to insert event")?;
@@ -91,7 +95,7 @@ pub async fn list_pending_notifications(pool: &DbPool, limit: i64) -> Result<Vec
     let rows = sqlx::query(
         r#"
         SELECT n.id as notif_id,
-               e.id as event_id, e.source, e.event_type, e.title, e.description, e.priority
+               e.id as event_id, e.source, e.event_type, e.title, e.description, e.priority, e.url
         FROM notifications n
         JOIN events e ON e.id = n.event_id
         WHERE n.status = 'pending'
@@ -114,6 +118,7 @@ pub async fn list_pending_notifications(pool: &DbPool, limit: i64) -> Result<Vec
             title: row.get("title"),
             description: row.get("description"),
             priority: row.get("priority"),
+            url: row.get("url"),
         };
         out.push((notif_id, event));
     }
@@ -238,6 +243,99 @@ pub async fn set_worker_state(pool: &DbPool, worker_name: &str, key: &str, value
     .await
     .context("failed to write worker_state")?;
     Ok(())
+}
+
+pub async fn update_event_enrichment(
+    pool: &DbPool,
+    event_id: i64,
+    description: &str,
+    priority: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE events SET description=?2, priority=?3 WHERE id=?1")
+        .bind(event_id)
+        .bind(description)
+        .bind(priority)
+        .execute(pool)
+        .await
+        .context("failed to update event enrichment")?;
+    Ok(())
+}
+
+pub async fn record_ai_usage(
+    pool: &DbPool,
+    provider: &str,
+    model: &str,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO ai_usage (provider, model, input_tokens, output_tokens, estimated_cost) VALUES (?1, ?2, ?3, ?4, NULL)",
+    )
+    .bind(provider)
+    .bind(model)
+    .bind(input_tokens)
+    .bind(output_tokens)
+    .execute(pool)
+    .await
+    .context("failed to record ai usage")?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiUsageStats {
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub last_model: String,
+}
+
+pub async fn ai_usage_stats(pool: &DbPool) -> Result<AiUsageStats> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) as c, COALESCE(SUM(input_tokens),0) as inp, COALESCE(SUM(output_tokens),0) as outp FROM ai_usage",
+    )
+    .fetch_one(pool)
+    .await
+    .context("failed to read ai usage stats")?;
+    let calls: i64 = row.get("c");
+    let last_model = if calls > 0 {
+        sqlx::query("SELECT model FROM ai_usage ORDER BY id DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get::<String, _>("model"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Ok(AiUsageStats {
+        calls,
+        input_tokens: row.get("inp"),
+        output_tokens: row.get("outp"),
+        last_model,
+    })
+}
+
+pub async fn recent_events(pool: &DbPool, limit: i64) -> Result<Vec<StoredEvent>> {
+    let rows = sqlx::query(
+        "SELECT id, source, event_type, title, description, priority, url FROM events ORDER BY id DESC LIMIT ?1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to list recent events")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StoredEvent {
+            id: row.get("id"),
+            source: row.get("source"),
+            event_type: row.get("event_type"),
+            title: row.get("title"),
+            description: row.get("description"),
+            priority: row.get("priority"),
+            url: row.get("url"),
+        })
+        .collect())
 }
 
 pub async fn count_pending_notifications(pool: &DbPool) -> Result<i64> {

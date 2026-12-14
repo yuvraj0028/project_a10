@@ -1,4 +1,5 @@
 use crate::agents::{AgentContext, Worker};
+use crate::ai::provider::AIProvider;
 use crate::events::processor::process_event;
 use crate::models::agent::{AgentInfo, AgentStatus};
 use crate::storage::repositories;
@@ -16,12 +17,14 @@ pub fn spawn_worker(
     ctx: AgentContext,
     state: SharedAgentState,
     db: DbPool,
+    ai: Option<Arc<dyn AIProvider>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let name = worker.name().to_string();
         let mut interval = time::interval(Duration::from_secs(worker.interval_seconds().max(5)));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut consecutive_errors: u32 = 0;
 
         loop {
             // Wait for next scheduled tick (first tick fires immediately) or shutdown.
@@ -83,9 +86,10 @@ pub fn spawn_worker(
                         repositories::record_execution_log(&db, &name, "ok", elapsed_ms, count, None)
                             .await;
 
+                    consecutive_errors = 0;
                     tracing::info!(worker = %name, events = count, elapsed_ms = elapsed_ms, "tick complete");
                     for event in events {
-                        if let Err(e) = process_event(&db, event).await {
+                        if let Err(e) = process_event(&db, event, &ai).await {
                             tracing::error!(worker = %name, error = %e, "event processing failed");
                         }
                     }
@@ -108,6 +112,18 @@ pub fn spawn_worker(
                     )
                     .await;
                     tracing::error!(worker = %name, error = %msg, elapsed_ms = elapsed_ms, "tick failed");
+                    consecutive_errors += 1;
+                    let shift = (consecutive_errors - 1).min(4);
+                    let backoff_secs = (15u64 << shift).min(300);
+                    tracing::warn!(worker = %name, backoff_seconds = backoff_secs, consecutive_errors = consecutive_errors, "backing off before next tick");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

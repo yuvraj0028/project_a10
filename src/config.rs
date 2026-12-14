@@ -37,6 +37,7 @@ pub struct Config {
     pub log_level: String,
     pub db_path: PathBuf,
     pub tick_seconds: u64,
+    pub http_timeout_seconds: u64,
 
     pub telegram_bot_token: Option<String>,
     pub telegram_auth: TelegramAuth,
@@ -50,6 +51,7 @@ pub struct Config {
     pub github_repos: Vec<String>,
 
     pub rss_feeds: Vec<String>,
+    pub rss_max_items_per_feed: usize,
 
     pub interval_github_seconds: u64,
     pub interval_rss_seconds: u64,
@@ -73,12 +75,13 @@ impl Config {
             log_level: get("A10_LOG_LEVEL", "info"),
             db_path: PathBuf::from(get("A10_DB_PATH", "data/a10.db")),
             tick_seconds: parse("A10_TICK_SECONDS", 30)?,
+            http_timeout_seconds: parse("A10_HTTP_TIMEOUT_SECONDS", 20)?,
 
             telegram_bot_token: opt("TELEGRAM_BOT_TOKEN"),
             telegram_auth: parse_telegram_auth("TELEGRAM_AUTHORIZED_USERS"),
 
             groq_api_key: opt("GROQ_API_KEY"),
-            groq_model: get("GROQ_MODEL", "llama-3.1-8b-instant"),
+            groq_model: get("GROQ_MODEL", "openai/gpt-oss-20b"),
             groq_timeout_seconds: parse("GROQ_TIMEOUT_SECONDS", 20)?,
             groq_max_tokens: parse("GROQ_MAX_TOKENS", 512)?,
 
@@ -86,6 +89,7 @@ impl Config {
             github_repos: parse_csv("GITHUB_REPOS"),
 
             rss_feeds: parse_csv("RSS_FEEDS"),
+            rss_max_items_per_feed: parse("RSS_MAX_ITEMS_PER_FEED", 20usize)?,
 
             interval_github_seconds: parse("INTERVAL_GITHUB_SECONDS", 900)?,
             interval_rss_seconds: parse("INTERVAL_RSS_SECONDS", 1800)?,

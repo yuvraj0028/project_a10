@@ -4,12 +4,15 @@ pub mod jobs;
 pub mod rss;
 
 use crate::models::event::Event;
+use crate::storage::sqlite::DbPool;
 use anyhow::Result;
 use async_trait::async_trait;
 
 #[derive(Debug, Clone)]
 pub struct AgentContext {
     pub node_name: String,
+    pub db: DbPool,
+    pub http: reqwest::Client,
 }
 
 /// A worker is an independent monitoring/automation unit.

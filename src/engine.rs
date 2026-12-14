@@ -3,6 +3,8 @@ use crate::agents::health::HealthAgent;
 use crate::agents::jobs::JobsAgent;
 use crate::agents::rss::RssAgent;
 use crate::agents::{AgentContext, Worker};
+use crate::ai::groq::GroqProvider;
+use crate::ai::provider::AIProvider;
 use crate::config::Config;
 use crate::models::agent::AgentInfo;
 use crate::notifications::telegram::TelegramNotifier;
@@ -57,6 +59,7 @@ impl Engine {
                 enabled: self.config.enable_rss,
                 interval_seconds: self.config.interval_rss_seconds,
                 feeds: self.config.rss_feeds.clone(),
+                max_items_per_feed: self.config.rss_max_items_per_feed,
             }),
             Arc::new(GitHubAgent {
                 enabled: self.config.enable_github,
@@ -71,8 +74,44 @@ impl Engine {
     }
 
     pub async fn run(self) -> Result<()> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(self.config.http_timeout_seconds.max(5)))
+            .user_agent("a10-node/0.1")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        // Optional AI provider (rule-gated in the event processor).
+        let ai: Option<Arc<dyn AIProvider>> =
+            match (&self.config.groq_api_key, self.config.enable_ai) {
+                (Some(key), true) => match GroqProvider::new(
+                    key.clone(),
+                    self.config.groq_model.clone(),
+                    self.config.groq_timeout_seconds,
+                    self.config.groq_max_tokens,
+                ) {
+                    Ok(p) => {
+                        tracing::info!(model = %self.config.groq_model, "groq ai provider enabled");
+                        Some(Arc::new(p))
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to initialize groq provider; continuing without ai");
+                        None
+                    }
+                },
+                (Some(_), false) => {
+                    tracing::info!("ai disabled by config (ENABLE_AI=false)");
+                    None
+                }
+                _ => {
+                    tracing::info!("groq not configured; ai disabled");
+                    None
+                }
+            };
+
         let ctx = AgentContext {
             node_name: self.config.node_name.clone(),
+            db: self.db.clone(),
+            http,
         };
 
         // Recovery: clear stale "running" flags left by abrupt kills.
@@ -107,6 +146,7 @@ impl Engine {
                 ctx.clone(),
                 self.state.clone(),
                 self.db.clone(),
+                ai.clone(),
                 self.shutdown_rx.clone(),
             ));
         }
@@ -208,15 +248,20 @@ async fn run_notification_dispatcher(
         }
 
         for (notif_id, event) in pending {
-            let text = format!(
+            let mut text = format!(
                 "[A10][{}][{}]\n{}\n\n{}\n\nsource: {} / id: {}",
                 event.priority.to_uppercase(),
                 event.event_type,
                 event.title,
-                event.description,
+                truncate_for_telegram(&event.description, 2000),
                 event.source,
                 event.id
             );
+            if let Some(url) = &event.url {
+                if !url.trim().is_empty() {
+                    text.push_str(&format!("\n{url}"));
+                }
+            }
 
             let mut ok = true;
             let mut last_err: Option<String> = None;
@@ -304,11 +349,39 @@ async fn run_telegram_command_loop(
 
 async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &SharedAgentState) -> String {
     let parts: Vec<&str> = text.trim().split_whitespace().collect();
-    let cmd = parts.first().copied().unwrap_or("").to_lowercase();
-    match cmd.as_str() {
+    let raw_cmd = parts.first().copied().unwrap_or("").to_lowercase();
+    // Telegram may send /cmd@botname
+    let cmd = raw_cmd.split('@').next().unwrap_or("").trim();
+    match cmd {
         "/start" | "/help" => {
-            "A10 Node commands:\n/status - node and worker status\n/agents - list workers\n/pause <name> - pause worker\n/resume <name> - resume worker\n/help - this message".to_string()
+            "A10 Node commands:\n/status - node and worker status\n/agents - list workers\n/digest - latest events\n/cost - ai usage\n/pause <name> - pause worker\n/resume <name> - resume worker\n/help - this message".to_string()
         }
+        "/cost" => match repositories::ai_usage_stats(db).await {
+            Ok(s) => format!(
+                "AI usage\nCalls: {}\nInput tokens: {}\nOutput tokens: {}\nLast model: {}",
+                s.calls,
+                s.input_tokens,
+                s.output_tokens,
+                if s.last_model.is_empty() { "n/a" } else { &s.last_model }
+            ),
+            Err(e) => format!("Failed to read ai usage: {e}"),
+        },
+        "/digest" => match repositories::recent_events(db, 10).await {
+            Ok(events) if !events.is_empty() => {
+                let mut lines = vec!["Latest events:".to_string()];
+                for ev in events {
+                    lines.push(format!(
+                        "- [{}][{}] {}",
+                        ev.priority.to_uppercase(),
+                        ev.source,
+                        ev.title
+                    ));
+                }
+                lines.join("\n")
+            }
+            Ok(_) => "No events recorded yet.".to_string(),
+            Err(e) => format!("Failed to read events: {e}"),
+        },
         "/status" => {
             let pending = repositories::count_pending_notifications(db).await.unwrap_or(-1);
             let map = state.lock().await;
@@ -317,15 +390,19 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
                 format!("Workers: {}", map.len()),
                 format!("Pending notifications: {}", pending),
             ];
-            for (name, info) in map.iter() {
-                lines.push(format!(
-                    "- {}: {} (every {}s)",
-                    name,
-                    info.last_status.as_str(),
-                    info.interval_seconds
-                ));
-            }
-            lines.sort();
+            let mut workers: Vec<String> = map
+                .iter()
+                .map(|(name, info)| {
+                    format!(
+                        "- {}: {} (every {}s)",
+                        name,
+                        info.last_status.as_str(),
+                        info.interval_seconds
+                    )
+                })
+                .collect();
+            workers.sort();
+            lines.extend(workers);
             lines.join("\n")
         }
         "/agents" => {
@@ -333,27 +410,29 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
             if map.is_empty() {
                 return "No workers registered.".to_string();
             }
-            let mut lines = Vec::new();
-            for (name, info) in map.iter() {
-                let last = info
-                    .last_execution
-                    .map(|t| t.to_rfc3339())
-                    .unwrap_or_else(|| "never".to_string());
-                let err = info.last_error.clone().unwrap_or_default();
-                lines.push(format!(
-                    "- {} | enabled={} | status={} | interval={}s | last={}{}",
-                    name,
-                    info.enabled,
-                    info.last_status.as_str(),
-                    info.interval_seconds,
-                    last,
-                    if err.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" | err={}", err)
-                    }
-                ));
-            }
+            let mut lines: Vec<String> = map
+                .iter()
+                .map(|(name, info)| {
+                    let last = info
+                        .last_execution
+                        .map(|t| t.to_rfc3339())
+                        .unwrap_or_else(|| "never".to_string());
+                    let err = info.last_error.clone().unwrap_or_default();
+                    format!(
+                        "- {} | enabled={} | status={} | interval={}s | last={}{}",
+                        name,
+                        info.enabled,
+                        info.last_status.as_str(),
+                        info.interval_seconds,
+                        last,
+                        if err.is_empty() {
+                            "".to_string()
+                        } else {
+                            format!(" | err={}", err)
+                        }
+                    )
+                })
+                .collect();
             lines.sort();
             lines.join("\n")
         }
@@ -370,6 +449,16 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
             set_worker_enabled(state, db, name, true).await
         }
         _ => "Unknown command. Use /help.".to_string(),
+    }
+}
+
+fn truncate_for_telegram(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max).collect();
+        t.push('…');
+        t
     }
 }
 
