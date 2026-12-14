@@ -1,0 +1,419 @@
+use crate::agents::github::GitHubAgent;
+use crate::agents::health::HealthAgent;
+use crate::agents::jobs::JobsAgent;
+use crate::agents::rss::RssAgent;
+use crate::agents::{AgentContext, Worker};
+use crate::config::Config;
+use crate::models::agent::AgentInfo;
+use crate::notifications::telegram::TelegramNotifier;
+use crate::scheduler::{self, SharedAgentState};
+use crate::storage::repositories;
+use crate::storage::sqlite::DbPool;
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{watch, Mutex};
+use tokio::time::Duration;
+
+pub struct Engine {
+    config: Config,
+    db: DbPool,
+    state: SharedAgentState,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl Engine {
+    pub fn new(config: Config, db: DbPool) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        Self {
+            config,
+            db,
+            state: Arc::new(Mutex::new(HashMap::new())),
+            shutdown_tx,
+            shutdown_rx,
+        }
+    }
+
+    pub fn state(&self) -> SharedAgentState {
+        self.state.clone()
+    }
+
+    pub fn db(&self) -> DbPool {
+        self.db.clone()
+    }
+
+    pub fn shutdown_handle(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
+    fn build_workers(&self) -> Vec<Arc<dyn Worker>> {
+        vec![
+            Arc::new(HealthAgent {
+                enabled: self.config.enable_health,
+                interval_seconds: self.config.interval_health_seconds,
+            }),
+            Arc::new(RssAgent {
+                enabled: self.config.enable_rss,
+                interval_seconds: self.config.interval_rss_seconds,
+                feeds: self.config.rss_feeds.clone(),
+            }),
+            Arc::new(GitHubAgent {
+                enabled: self.config.enable_github,
+                interval_seconds: self.config.interval_github_seconds,
+                repos: self.config.github_repos.clone(),
+            }),
+            Arc::new(JobsAgent {
+                enabled: self.config.enable_jobs,
+                interval_seconds: self.config.interval_jobs_seconds,
+            }),
+        ]
+    }
+
+    pub async fn run(self) -> Result<()> {
+        let ctx = AgentContext {
+            node_name: self.config.node_name.clone(),
+        };
+
+        // Recovery: clear stale "running" flags left by abrupt kills.
+        let reset = repositories::reset_stale_running_agents(&self.db).await.unwrap_or(0);
+        if reset > 0 {
+            tracing::warn!(count = reset, "reset stale running agent states from previous run");
+        }
+
+        // Seed in-memory + DB state so status reflects configured workers on boot.
+        {
+            let mut map = self.state.lock().await;
+            for w in self.build_workers() {
+                let info = AgentInfo::new(w.name(), w.enabled(), w.interval_seconds());
+                let _ = repositories::upsert_agent_state(&self.db, &info).await;
+                map.insert(w.name().to_string(), info);
+            }
+        }
+
+        let mut handles = Vec::new();
+        for worker in self.build_workers() {
+            if !worker.enabled() {
+                tracing::info!(worker = worker.name(), "worker disabled by config");
+                continue;
+            }
+            tracing::info!(
+                worker = worker.name(),
+                interval_seconds = worker.interval_seconds(),
+                "starting worker"
+            );
+            handles.push(scheduler::spawn_worker(
+                worker,
+                ctx.clone(),
+                self.state.clone(),
+                self.db.clone(),
+                self.shutdown_rx.clone(),
+            ));
+        }
+
+        // Telegram services (optional): command polling + notification dispatcher.
+        let telegram = match &self.config.telegram_bot_token {
+            Some(token) if !self.config.telegram_auth.is_empty() => {
+                let auth = crate::notifications::telegram::TelegramAuth {
+                    user_ids: self.config.telegram_auth.user_ids.clone(),
+                    usernames: self.config.telegram_auth.usernames.clone(),
+                };
+                match TelegramNotifier::new(token.clone(), auth) {
+                    Ok(tg) => Some(Arc::new(tg)),
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to initialize telegram notifier");
+                        None
+                    }
+                }
+            }
+            _ => {
+                tracing::info!("telegram not configured; command/notification services disabled");
+                None
+            }
+        };
+
+        if let Some(tg) = telegram.clone() {
+            // Delivery targets: start with configured numeric IDs. Username-authorized users
+            // are added at runtime when they message the bot (so push works after /start).
+            let targets: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(self.config.telegram_auth.user_ids.clone()));
+            if targets.lock().await.is_empty() && !self.config.telegram_auth.usernames.is_empty() {
+                tracing::info!("telegram authorized by username only; send /start to the bot to enable push notifications this session");
+            }
+
+            handles.push(tokio::spawn(run_telegram_command_loop(
+                tg.clone(),
+                self.db.clone(),
+                self.state.clone(),
+                targets.clone(),
+                self.shutdown_rx.clone(),
+                self.config.node_name.clone(),
+            )));
+            handles.push(tokio::spawn(run_notification_dispatcher(
+                tg,
+                self.db.clone(),
+                targets,
+                self.shutdown_rx.clone(),
+            )));
+        }
+
+        wait_for_shutdown_signal().await;
+        tracing::info!("shutdown signal received, stopping workers");
+        let _ = self.shutdown_tx.send(true);
+
+        for handle in handles {
+            let _ = handle.await;
+        }
+
+        tracing::info!("engine stopped cleanly");
+        Ok(())
+    }
+}
+
+async fn run_notification_dispatcher(
+    tg: Arc<TelegramNotifier>,
+    db: DbPool,
+    targets: Arc<Mutex<Vec<i64>>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+                continue;
+            }
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let pending = match repositories::list_pending_notifications(&db, 20).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to load pending notifications");
+                continue;
+            }
+        };
+        if pending.is_empty() {
+            continue;
+        }
+
+        let chat_ids = targets.lock().await.clone();
+        if chat_ids.is_empty() {
+            // No known delivery target yet (username-only config before first /start).
+            // Leave notifications pending for retry.
+            tracing::debug!("pending notifications exist but no telegram delivery target is registered yet");
+            continue;
+        }
+
+        for (notif_id, event) in pending {
+            let text = format!(
+                "[A10][{}][{}]\n{}\n\n{}\n\nsource: {} / id: {}",
+                event.priority.to_uppercase(),
+                event.event_type,
+                event.title,
+                event.description,
+                event.source,
+                event.id
+            );
+
+            let mut ok = true;
+            let mut last_err: Option<String> = None;
+            for chat_id in &chat_ids {
+                if let Err(e) = tg.send_message(*chat_id, &text).await {
+                    ok = false;
+                    last_err = Some(e.to_string());
+                    tracing::error!(chat_id = *chat_id, notif_id = notif_id, error = %e, "telegram notification failed");
+                }
+            }
+
+            if ok {
+                let _ = repositories::mark_notification_sent(&db, notif_id).await;
+            } else if let Some(err) = last_err {
+                let _ = repositories::mark_notification_failed(&db, notif_id, &err).await;
+            }
+        }
+    }
+    tracing::info!("notification dispatcher stopped");
+}
+
+async fn run_telegram_command_loop(
+    tg: Arc<TelegramNotifier>,
+    db: DbPool,
+    state: SharedAgentState,
+    targets: Arc<Mutex<Vec<i64>>>,
+    mut shutdown: watch::Receiver<bool>,
+    node_name: String,
+) {
+    let mut offset: Option<i64> = None;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let updates = tokio::select! {
+            res = tg.get_updates(offset, 20) => res,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+                continue;
+            }
+        };
+
+        let updates = match updates {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::error!(error = %e, "telegram getUpdates failed");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+
+        for upd in updates {
+            offset = Some(upd.update_id + 1);
+            let Some(msg) = upd.message else { continue; };
+            let Some(text) = msg.text.clone() else { continue; };
+            let from = msg.from.as_ref();
+            let from_id = from.map(|u| u.id).unwrap_or(msg.chat.id);
+            let from_username = from.and_then(|u| u.username.as_deref());
+            let chat_id = msg.chat.id;
+
+            if !tg.is_authorized(from_id, from_username) {
+                tracing::warn!(from_id = from_id, chat_id = chat_id, "ignored unauthorized telegram command");
+                let _ = tg.send_message(chat_id, "Unauthorized.").await;
+                continue;
+            }
+
+            // Register authorized chat as a delivery target (enables push after /start for username-only config).
+            {
+                let mut t = targets.lock().await;
+                if !t.contains(&chat_id) {
+                    t.push(chat_id);
+                    tracing::info!(chat_id = chat_id, "registered telegram delivery target");
+                }
+            }
+
+            let reply = handle_command(&text, &node_name, &db, &state).await;
+            if let Err(e) = tg.send_message(chat_id, &reply).await {
+                tracing::error!(error = %e, chat_id = chat_id, "failed to send telegram command reply");
+            }
+        }
+    }
+    tracing::info!("telegram command loop stopped");
+}
+
+async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &SharedAgentState) -> String {
+    let parts: Vec<&str> = text.trim().split_whitespace().collect();
+    let cmd = parts.first().copied().unwrap_or("").to_lowercase();
+    match cmd.as_str() {
+        "/start" | "/help" => {
+            "A10 Node commands:\n/status - node and worker status\n/agents - list workers\n/pause <name> - pause worker\n/resume <name> - resume worker\n/help - this message".to_string()
+        }
+        "/status" => {
+            let pending = repositories::count_pending_notifications(db).await.unwrap_or(-1);
+            let map = state.lock().await;
+            let mut lines = vec![
+                format!("Node: {}", node_name),
+                format!("Workers: {}", map.len()),
+                format!("Pending notifications: {}", pending),
+            ];
+            for (name, info) in map.iter() {
+                lines.push(format!(
+                    "- {}: {} (every {}s)",
+                    name,
+                    info.last_status.as_str(),
+                    info.interval_seconds
+                ));
+            }
+            lines.sort();
+            lines.join("\n")
+        }
+        "/agents" => {
+            let map = state.lock().await;
+            if map.is_empty() {
+                return "No workers registered.".to_string();
+            }
+            let mut lines = Vec::new();
+            for (name, info) in map.iter() {
+                let last = info
+                    .last_execution
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_else(|| "never".to_string());
+                let err = info.last_error.clone().unwrap_or_default();
+                lines.push(format!(
+                    "- {} | enabled={} | status={} | interval={}s | last={}{}",
+                    name,
+                    info.enabled,
+                    info.last_status.as_str(),
+                    info.interval_seconds,
+                    last,
+                    if err.is_empty() {
+                        "".to_string()
+                    } else {
+                        format!(" | err={}", err)
+                    }
+                ));
+            }
+            lines.sort();
+            lines.join("\n")
+        }
+        "/pause" => {
+            let Some(name) = parts.get(1) else {
+                return "Usage: /pause <worker>".to_string();
+            };
+            set_worker_enabled(state, db, name, false).await
+        }
+        "/resume" => {
+            let Some(name) = parts.get(1) else {
+                return "Usage: /resume <worker>".to_string();
+            };
+            set_worker_enabled(state, db, name, true).await
+        }
+        _ => "Unknown command. Use /help.".to_string(),
+    }
+}
+
+async fn set_worker_enabled(state: &SharedAgentState, db: &DbPool, name: &str, enabled: bool) -> String {
+    let mut map = state.lock().await;
+    let Some(info) = map.get_mut(name) else {
+        return format!("Unknown worker: {}", name);
+    };
+    info.enabled = enabled;
+    info.last_status = if enabled {
+        crate::models::agent::AgentStatus::Idle
+    } else {
+        crate::models::agent::AgentStatus::Paused
+    };
+    let snapshot = info.clone();
+    drop(map);
+    let _ = repositories::upsert_agent_state(db, &snapshot).await;
+    if enabled {
+        format!("Worker '{}' resumed.", name)
+    } else {
+        format!("Worker '{}' paused.", name)
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

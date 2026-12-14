@@ -1,0 +1,7 @@
+/target
+/.env
+/data/*.db
+/data/*.db-*
+/logs/*.log
+.DS_Store
+/temp

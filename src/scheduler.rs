@@ -1,0 +1,115 @@
+use crate::agents::{AgentContext, Worker};
+use crate::events::processor::process_event;
+use crate::models::agent::{AgentInfo, AgentStatus};
+use crate::storage::repositories;
+use crate::storage::sqlite::DbPool;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::time::{self, MissedTickBehavior};
+
+pub type SharedAgentState = Arc<Mutex<HashMap<String, AgentInfo>>>;
+
+pub fn spawn_worker(
+    worker: Arc<dyn Worker>,
+    ctx: AgentContext,
+    state: SharedAgentState,
+    db: DbPool,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let name = worker.name().to_string();
+        let mut interval = time::interval(Duration::from_secs(worker.interval_seconds().max(5)));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            // Wait for next scheduled tick (first tick fires immediately) or shutdown.
+            tokio::select! {
+                _ = interval.tick() => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        tracing::info!(worker = %name, "worker stopping (shutdown)");
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            if *shutdown.borrow() {
+                tracing::info!(worker = %name, "worker stopping (shutdown)");
+                break;
+            }
+
+            // Overlap/enable guard.
+            {
+                let mut map = state.lock().await;
+                let entry = map.entry(name.clone()).or_insert_with(|| {
+                    AgentInfo::new(name.clone(), worker.enabled(), worker.interval_seconds())
+                });
+                if !worker.enabled() || !entry.enabled {
+                    entry.last_status = AgentStatus::Paused;
+                    let _ = repositories::upsert_agent_state(&db, entry).await;
+                    continue;
+                }
+                if entry.last_status == AgentStatus::Running {
+                    tracing::warn!(worker = %name, "skipping tick: previous run still in progress");
+                    continue;
+                }
+                entry.last_status = AgentStatus::Running;
+                entry.last_error = None;
+                let _ = repositories::upsert_agent_state(&db, entry).await;
+            }
+
+            let started = std::time::Instant::now();
+            let result = worker.tick(&ctx).await;
+            let elapsed_ms = started.elapsed().as_millis() as i64;
+
+            let mut map = state.lock().await;
+            let entry = map.entry(name.clone()).or_insert_with(|| {
+                AgentInfo::new(name.clone(), worker.enabled(), worker.interval_seconds())
+            });
+            entry.last_execution = Some(chrono::Utc::now());
+
+            match result {
+                Ok(events) => {
+                    let count = events.len() as i64;
+                    entry.last_status = AgentStatus::Idle;
+                    let info_snapshot = entry.clone();
+                    drop(map);
+
+                    let _ = repositories::upsert_agent_state(&db, &info_snapshot).await;
+                    let _ =
+                        repositories::record_execution_log(&db, &name, "ok", elapsed_ms, count, None)
+                            .await;
+
+                    tracing::info!(worker = %name, events = count, elapsed_ms = elapsed_ms, "tick complete");
+                    for event in events {
+                        if let Err(e) = process_event(&db, event).await {
+                            tracing::error!(worker = %name, error = %e, "event processing failed");
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    entry.last_status = AgentStatus::Error;
+                    entry.last_error = Some(msg.clone());
+                    let info_snapshot = entry.clone();
+                    drop(map);
+
+                    let _ = repositories::upsert_agent_state(&db, &info_snapshot).await;
+                    let _ = repositories::record_execution_log(
+                        &db,
+                        &name,
+                        "error",
+                        elapsed_ms,
+                        0,
+                        Some(&msg),
+                    )
+                    .await;
+                    tracing::error!(worker = %name, error = %msg, elapsed_ms = elapsed_ms, "tick failed");
+                }
+            }
+        }
+    })
+}
