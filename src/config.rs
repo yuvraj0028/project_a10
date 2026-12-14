@@ -38,6 +38,7 @@ pub struct Config {
     pub db_path: PathBuf,
     pub tick_seconds: u64,
     pub http_timeout_seconds: u64,
+    pub retention_days: u64,
 
     pub telegram_bot_token: Option<String>,
     pub telegram_auth: TelegramAuth,
@@ -83,6 +84,7 @@ impl Config {
             db_path: PathBuf::from(get("A10_DB_PATH", "data/a10.db")),
             tick_seconds: parse("A10_TICK_SECONDS", 30)?,
             http_timeout_seconds: parse("A10_HTTP_TIMEOUT_SECONDS", 20)?,
+            retention_days: parse("A10_RETENTION_DAYS", 90)?,
 
             telegram_bot_token: opt("TELEGRAM_BOT_TOKEN"),
             telegram_auth: parse_telegram_auth("TELEGRAM_AUTHORIZED_USERS"),

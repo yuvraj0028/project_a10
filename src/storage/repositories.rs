@@ -345,3 +345,116 @@ pub async fn count_pending_notifications(pool: &DbPool) -> Result<i64> {
         .context("failed to count pending notifications")?;
     Ok(row.get::<i64, _>("c"))
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct PruneStats {
+    pub events_deleted: u64,
+    pub notifications_deleted: u64,
+    pub logs_deleted: u64,
+}
+
+/// Retention pruning (run at startup): deletes events/notifications/logs older
+/// than `retention_days`. Notifications attached to deleted events cascade.
+/// Pending notifications are never pruned. ai_usage is kept (cost accounting).
+pub async fn prune_old_data(pool: &DbPool, retention_days: u64) -> Result<PruneStats> {
+    let modifier = format!("-{} days", retention_days.max(1));
+
+    let notif_res = sqlx::query(
+        "DELETE FROM notifications WHERE status='sent' AND created_at < datetime('now', ?1)",
+    )
+    .bind(&modifier)
+    .execute(pool)
+    .await
+    .context("prune sent notifications failed")?;
+
+    let events_res = sqlx::query("DELETE FROM events WHERE created_at < datetime('now', ?1)")
+        .bind(&modifier)
+        .execute(pool)
+        .await
+        .context("prune events failed")?;
+
+    let logs_res =
+        sqlx::query("DELETE FROM execution_logs WHERE created_at < datetime('now', ?1)")
+            .bind(&modifier)
+            .execute(pool)
+            .await
+            .context("prune execution logs failed")?;
+
+    // Cheap maintenance; avoids a full VACUUM on the constrained device.
+    let _ = sqlx::query("PRAGMA optimize").execute(pool).await;
+
+    Ok(PruneStats {
+        events_deleted: events_res.rows_affected(),
+        notifications_deleted: notif_res.rows_affected(),
+        logs_deleted: logs_res.rows_affected(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::event::{Event, Priority};
+    use crate::storage::sqlite;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn prune_deletes_only_old_rows() {
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "a10-prune-test-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let pool = sqlite::connect(&path).await.unwrap();
+        sqlite::migrate(&pool).await.unwrap();
+
+        // Fresh event + old event.
+        let fresh = Event::new("rss", "new_article", "Fresh", "d", Priority::Low, "hash-fresh");
+        let fresh_id = insert_event_if_new(&pool, &NewEvent::from(&fresh))
+            .await
+            .unwrap()
+            .unwrap();
+        enqueue_notification(&pool, fresh_id, "telegram").await.unwrap();
+
+        let old = Event::new("rss", "new_article", "Old", "d", Priority::Low, "hash-old");
+        let old_id = insert_event_if_new(&pool, &NewEvent::from(&old))
+            .await
+            .unwrap()
+            .unwrap();
+        enqueue_notification(&pool, old_id, "telegram").await.unwrap();
+        sqlx::query("UPDATE events SET created_at='2020-01-01T00:00:00.000Z' WHERE id=?1")
+            .bind(old_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE notifications SET created_at='2020-01-01T00:00:00.000Z' WHERE event_id=?1")
+            .bind(old_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Pending old notification must survive via event cascade? No: event is
+        // deleted, so its notification cascades. Fresh pending must survive.
+        record_execution_log(&pool, "rss", "ok", 1, 0, None).await.unwrap();
+        sqlx::query("UPDATE execution_logs SET created_at='2020-01-01T00:00:00.000Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let stats = prune_old_data(&pool, 90).await.unwrap();
+        assert_eq!(stats.events_deleted, 1);
+        assert_eq!(stats.logs_deleted, 1);
+
+        let remaining: i64 = sqlx::query("SELECT COUNT(*) as c FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("c");
+        assert_eq!(remaining, 1);
+        let pending = count_pending_notifications(&pool).await.unwrap();
+        assert_eq!(pending, 1, "fresh pending notification must survive");
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+}

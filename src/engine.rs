@@ -129,6 +129,22 @@ impl Engine {
             tracing::warn!(count = reset, "reset stale running agent states from previous run");
         }
 
+        // Retention: prune aged rows so the DB stays small on-device.
+        match repositories::prune_old_data(&self.db, self.config.retention_days).await {
+            Ok(stats) => {
+                if stats.events_deleted > 0 || stats.logs_deleted > 0 || stats.notifications_deleted > 0 {
+                    tracing::info!(
+                        events = stats.events_deleted,
+                        notifications = stats.notifications_deleted,
+                        logs = stats.logs_deleted,
+                        retention_days = self.config.retention_days,
+                        "retention prune complete"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "retention prune failed at startup"),
+        }
+
         // Recovery visibility: pending notifications are replayed by the dispatcher.
         match repositories::count_pending_notifications(&self.db).await {
             Ok(n) if n > 0 => {

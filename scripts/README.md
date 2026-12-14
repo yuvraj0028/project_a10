@@ -13,6 +13,9 @@ hook starts the supervisor after reboot.
   SIGINT/SIGTERM forwarding to the node. Optional wakelock via `A10_WAKE_LOCK=1`.
 - `termux-boot-a10.sh` — copy to `~/.termux/boot/a10-node` (see header) so the
   supervisor starts at boot.
+- `backup-db.sh` — online SQLite backup (`sqlite3 .backup`, integrity-checked)
+  to `data/backups/`, keeping the newest 7. Run manually or from cron/Termux.
+  Requires `pkg install sqlite`.
 
 ## Manual start (no boot hook)
 

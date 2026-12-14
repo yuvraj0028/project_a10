@@ -72,7 +72,16 @@ impl RssAgent {
         if !status.is_success() {
             anyhow::bail!("feed {feed_url} returned status {status}");
         }
-        let bytes = resp.bytes().await.context("failed to read feed body")?;
+        // Cap body size: a hostile/huge feed must not OOM a 2 GB device.
+        const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
+        let mut resp = resp;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("failed to read feed body")? {
+            if bytes.len() + chunk.len() > MAX_FEED_BYTES {
+                anyhow::bail!("feed {feed_url} exceeded {MAX_FEED_BYTES} byte cap; skipping");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
 
         let feed = feed_rs::parser::parse(&bytes[..])
             .with_context(|| format!("failed to parse feed {feed_url}"))?;
