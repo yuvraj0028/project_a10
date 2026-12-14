@@ -106,7 +106,8 @@ for the annotated list). Essentials:
 | Variable | Purpose |
 |---|---|
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_AUTHORIZED_USERS` | Telegram bot; comma-separated numeric IDs and/or `@username`s. Numeric IDs make push delivery work right after a restart — username-only auth needs one `/start` per session to register the chat. |
-| `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_TIMEOUT_SECONDS`, `GROQ_MAX_TOKENS` | Groq inference. Model is configurable — provider catalogues change; e.g. `openai/gpt-oss-20b`. Set `ENABLE_AI=false` to disable AI entirely. |
+| `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_TIMEOUT_SECONDS`, `GROQ_MAX_TOKENS` | Groq inference. Model is configurable — provider catalogues change; default is the small/fast `allam-2-7b` (larger options like `openai/gpt-oss-20b` trade speed/quotas for quality). Set `ENABLE_AI=false` to disable AI entirely. |
+| `GROQ_MIN_INTERVAL_MS`, `GROQ_MAX_CALLS_PER_TICK`, `GROQ_MAX_CALLS_PER_DAY` | AI pacing + budgets (defaults 15000 ms ≈ 4/min, 5/tick, 100/day; `0` = unlimited). Beyond budget, events are stored/notified without AI instead of spending tokens or hitting rate limits. |
 | `RSS_FEEDS`, `RSS_MAX_ITEMS_PER_FEED` | RSS sources and per-feed cap |
 | `GITHUB_REPOS`, `GITHUB_TOKEN` (optional), `GITHUB_MAX_RELEASES_PER_POLL` | `owner/repo` list; token raises rate limits |
 | `JOB_SOURCES`, `JOB_KEYWORDS`, `JOB_EXCLUDE_KEYWORDS`, `JOB_LOCATIONS`, `JOB_MAX_PER_POLL` | Jobs sources (subset of `remoteok,arbeitnow,remotive`) and filters. Example for early-career backend roles: keywords `backend,rust,golang,...`, excludes `staff,senior,principal,lead,intern` |

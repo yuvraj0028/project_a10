@@ -47,6 +47,8 @@ pub struct Config {
     pub groq_timeout_seconds: u64,
     pub groq_max_tokens: u32,
     pub groq_min_interval_ms: u64,
+    pub groq_max_calls_per_tick: usize,
+    pub groq_max_calls_per_day: usize,
 
     pub github_token: Option<String>,
     pub github_repos: Vec<String>,
@@ -89,10 +91,12 @@ impl Config {
             telegram_auth: parse_telegram_auth("TELEGRAM_AUTHORIZED_USERS"),
 
             groq_api_key: opt("GROQ_API_KEY"),
-            groq_model: get("GROQ_MODEL", "openai/gpt-oss-20b"),
+            groq_model: get("GROQ_MODEL", "allam-2-7b"),
             groq_timeout_seconds: parse("GROQ_TIMEOUT_SECONDS", 20)?,
-            groq_max_tokens: parse("GROQ_MAX_TOKENS", 512)?,
-            groq_min_interval_ms: parse("GROQ_MIN_INTERVAL_MS", 6500)?,
+            groq_max_tokens: parse("GROQ_MAX_TOKENS", 384)?,
+            groq_min_interval_ms: parse("GROQ_MIN_INTERVAL_MS", 15000)?,
+            groq_max_calls_per_tick: parse("GROQ_MAX_CALLS_PER_TICK", 5usize)?,
+            groq_max_calls_per_day: parse("GROQ_MAX_CALLS_PER_DAY", 100usize)?,
 
             github_token: opt("GITHUB_TOKEN"),
             github_repos: parse_csv("GITHUB_REPOS"),

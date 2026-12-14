@@ -4,8 +4,47 @@ use crate::storage::repositories::{self, NewEvent};
 use crate::storage::sqlite::DbPool;
 use anyhow::Result;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
-pub type SharedAiProvider = Option<Arc<dyn AIProvider>>;
+/// AI spending brakes: at most `max_per_tick` calls per worker tick and
+/// `max_per_day` calls per day (0 = unlimited for either). Beyond budget,
+/// events are stored and notified plainly instead of spending tokens.
+pub struct AiBudget {
+    pub provider: Arc<dyn AIProvider>,
+    pub max_per_tick: usize,
+    pub max_per_day: usize,
+    used_this_tick: Mutex<usize>,
+}
+
+impl AiBudget {
+    pub fn new(provider: Arc<dyn AIProvider>, max_per_tick: usize, max_per_day: usize) -> Self {
+        Self {
+            provider,
+            max_per_tick,
+            max_per_day,
+            used_this_tick: Mutex::new(0),
+        }
+    }
+
+    pub async fn reset_tick(&self) {
+        *self.used_this_tick.lock().await = 0;
+    }
+
+    async fn try_consume_tick(&self) -> bool {
+        if self.max_per_tick == 0 {
+            return true;
+        }
+        let mut used = self.used_this_tick.lock().await;
+        if *used >= self.max_per_tick {
+            false
+        } else {
+            *used += 1;
+            true
+        }
+    }
+}
+
+pub type SharedAiBudget = Option<Arc<AiBudget>>;
 
 /// Rule gate: only spend AI calls on events worth analyzing.
 pub fn needs_ai(event: &Event, ai_enabled: bool) -> bool {
@@ -80,16 +119,43 @@ fn build_ai_input(event: &Event) -> String {
     if let Some(url) = &event.url {
         s.push_str(&format!("URL: {url}\n"));
     }
-    s.push_str(&format!("Content:\n{}", truncate_chars(&event.description, 2000)));
+    s.push_str(&format!("Content:\n{}", truncate_chars(&event.description, 1200)));
     s
+}
+
+async fn ai_budget_allows(pool: &DbPool, budget: &AiBudget, event_id: i64) -> bool {
+    if budget.max_per_day > 0 {
+        match repositories::count_ai_calls_today(pool).await {
+            Ok(today) if (today as usize) >= budget.max_per_day => {
+                tracing::info!(
+                    id = event_id,
+                    ai_calls_today = today,
+                    max_per_day = budget.max_per_day,
+                    "ai daily budget exhausted; storing plain event"
+                );
+                return false;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "failed to check daily ai budget; continuing"),
+        }
+    }
+    if !budget.try_consume_tick().await {
+        tracing::info!(
+            id = event_id,
+            max_per_tick = budget.max_per_tick,
+            "ai per-tick budget exhausted; storing plain event"
+        );
+        return false;
+    }
+    true
 }
 
 /// Process an event:
 /// 1. validate
 /// 2. dedupe + persist (content_hash unique) — duplicates never reach AI
-/// 3. rule-gated AI analysis (summary/category/relevance), usage recorded
+/// 3. rule-gated + budget-limited AI analysis (summary/category/relevance), usage recorded
 /// 4. enqueue notification (Telegram channel) for new events
-pub async fn process_event(pool: &DbPool, event: Event, ai: &SharedAiProvider) -> Result<()> {
+pub async fn process_event(pool: &DbPool, event: Event, ai: &SharedAiBudget) -> Result<()> {
     if event.title.trim().is_empty() {
         anyhow::bail!("invalid event: empty title");
     }
@@ -117,10 +183,10 @@ pub async fn process_event(pool: &DbPool, event: Event, ai: &SharedAiProvider) -
     let mut final_description = event.description.clone();
     let mut final_priority = event.priority.clone();
 
-    if let Some(provider) = ai {
-        if needs_ai(&event, true) {
+    if let Some(budget) = ai {
+        if needs_ai(&event, true) && ai_budget_allows(pool, budget, event_id).await {
             let input = build_ai_input(&event);
-            match provider.analyze_detailed(&input).await {
+            match budget.provider.analyze_detailed(&input).await {
                 Ok(result) => {
                     let parsed = parse_ai_output(&result.text);
                     if !parsed.summary.is_empty() {
@@ -206,6 +272,29 @@ mod tests {
         assert_eq!(p.category.as_deref(), Some("Rust"));
         assert_eq!(p.relevance, Some(Priority::High));
         assert_eq!(p.summary, "Rust 1.85 released.");
+    }
+
+    #[tokio::test]
+    async fn budget_limits_per_tick_and_resets() {
+        use crate::ai::groq::GroqProvider;
+        let provider: Arc<dyn AIProvider> = Arc::new(
+            GroqProvider::new("test-key".into(), "m".into(), 5, 64, 0).unwrap(),
+        );
+        let budget = AiBudget::new(provider, 2, 0);
+        assert!(budget.try_consume_tick().await);
+        assert!(budget.try_consume_tick().await);
+        assert!(!budget.try_consume_tick().await);
+        budget.reset_tick().await;
+        assert!(budget.try_consume_tick().await);
+
+        // 0 = unlimited per tick
+        let provider: Arc<dyn AIProvider> = Arc::new(
+            GroqProvider::new("test-key".into(), "m".into(), 5, 64, 0).unwrap(),
+        );
+        let unlimited = AiBudget::new(provider, 0, 0);
+        for _ in 0..10 {
+            assert!(unlimited.try_consume_tick().await);
+        }
     }
 
     #[test]

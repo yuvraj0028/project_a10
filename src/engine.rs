@@ -77,8 +77,8 @@ impl Engine {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        // Optional AI provider (rule-gated in the event processor).
-        let ai: Option<Arc<dyn AIProvider>> =
+        // Optional AI provider (rule-gated + budget-limited in the event processor).
+        let ai: Option<Arc<crate::events::processor::AiBudget>> =
             match (&self.config.groq_api_key, self.config.enable_ai) {
                 (Some(key), true) => match GroqProvider::new(
                     key.clone(),
@@ -88,8 +88,18 @@ impl Engine {
                     self.config.groq_min_interval_ms,
                 ) {
                     Ok(p) => {
-                        tracing::info!(model = %self.config.groq_model, "groq ai provider enabled");
-                        Some(Arc::new(p))
+                        tracing::info!(
+                            model = %self.config.groq_model,
+                            max_calls_per_tick = self.config.groq_max_calls_per_tick,
+                            max_calls_per_day = self.config.groq_max_calls_per_day,
+                            "groq ai provider enabled"
+                        );
+                        let provider: Arc<dyn AIProvider> = Arc::new(p);
+                        Some(Arc::new(crate::events::processor::AiBudget::new(
+                            provider,
+                            self.config.groq_max_calls_per_tick,
+                            self.config.groq_max_calls_per_day,
+                        )))
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "failed to initialize groq provider; continuing without ai");
@@ -267,20 +277,7 @@ async fn run_notification_dispatcher(
         }
 
         for (notif_id, event) in pending {
-            let mut text = format!(
-                "[A10][{}][{}]\n{}\n\n{}\n\nsource: {} / id: {}",
-                event.priority.to_uppercase(),
-                event.event_type,
-                event.title,
-                truncate_for_telegram(&event.description, 2000),
-                event.source,
-                event.id
-            );
-            if let Some(url) = &event.url {
-                if !url.trim().is_empty() {
-                    text.push_str(&format!("\n{url}"));
-                }
-            }
+            let text = crate::notifications::format::format_event_notification(&event);
 
             let mut ok = true;
             let mut last_err: Option<String> = None;
@@ -475,16 +472,6 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
             set_worker_enabled(state, db, name, true).await
         }
         _ => "Unknown command. Use /help.".to_string(),
-    }
-}
-
-fn truncate_for_telegram(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max).collect();
-        t.push('…');
-        t
     }
 }
 

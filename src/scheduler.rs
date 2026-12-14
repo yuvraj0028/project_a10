@@ -1,6 +1,5 @@
 use crate::agents::{AgentContext, Worker};
-use crate::ai::provider::AIProvider;
-use crate::events::processor::process_event;
+use crate::events::processor::{process_event, AiBudget};
 use crate::models::agent::{AgentInfo, AgentStatus};
 use crate::storage::repositories;
 use crate::storage::sqlite::DbPool;
@@ -17,7 +16,7 @@ pub fn spawn_worker(
     ctx: AgentContext,
     state: SharedAgentState,
     db: DbPool,
-    ai: Option<Arc<dyn AIProvider>>,
+    ai: Option<Arc<AiBudget>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -88,6 +87,9 @@ pub fn spawn_worker(
 
                     consecutive_errors = 0;
                     tracing::info!(worker = %name, events = count, elapsed_ms = elapsed_ms, "tick complete");
+                    if let Some(budget) = &ai {
+                        budget.reset_tick().await;
+                    }
                     for event in events {
                         if let Err(e) = process_event(&db, event, &ai).await {
                             tracing::error!(worker = %name, error = %e, "event processing failed");

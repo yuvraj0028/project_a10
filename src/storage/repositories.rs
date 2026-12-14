@@ -31,7 +31,6 @@ impl From<&Event> for NewEvent {
 
 #[derive(Debug, Clone)]
 pub struct StoredEvent {
-    pub id: i64,
     pub source: String,
     pub event_type: String,
     pub title: String,
@@ -112,7 +111,6 @@ pub async fn list_pending_notifications(pool: &DbPool, limit: i64) -> Result<Vec
     for row in rows {
         let notif_id: i64 = row.get("notif_id");
         let event = StoredEvent {
-            id: row.get("event_id"),
             source: row.get("source"),
             event_type: row.get("event_type"),
             title: row.get("title"),
@@ -316,6 +314,14 @@ pub async fn ai_usage_stats(pool: &DbPool) -> Result<AiUsageStats> {
     })
 }
 
+pub async fn count_ai_calls_today(pool: &DbPool) -> Result<i64> {
+    let row = sqlx::query("SELECT COUNT(*) as c FROM ai_usage WHERE created_at >= date('now')")
+        .fetch_one(pool)
+        .await
+        .context("failed to count ai calls today")?;
+    Ok(row.get::<i64, _>("c"))
+}
+
 pub async fn recent_events(pool: &DbPool, limit: i64) -> Result<Vec<StoredEvent>> {
     let rows = sqlx::query(
         "SELECT id, source, event_type, title, description, priority, url FROM events ORDER BY id DESC LIMIT ?1",
@@ -327,7 +333,6 @@ pub async fn recent_events(pool: &DbPool, limit: i64) -> Result<Vec<StoredEvent>
     Ok(rows
         .into_iter()
         .map(|row| StoredEvent {
-            id: row.get("id"),
             source: row.get("source"),
             event_type: row.get("event_type"),
             title: row.get("title"),
