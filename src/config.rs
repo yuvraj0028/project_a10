@@ -54,6 +54,12 @@ pub struct Config {
     pub rss_feeds: Vec<String>,
     pub rss_max_items_per_feed: usize,
 
+    pub job_sources: Vec<String>,
+    pub job_keywords: Vec<String>,
+    pub job_exclude_keywords: Vec<String>,
+    pub job_locations: Vec<String>,
+    pub job_max_per_poll: usize,
+
     pub interval_github_seconds: u64,
     pub interval_rss_seconds: u64,
     pub interval_jobs_seconds: u64,
@@ -92,6 +98,19 @@ impl Config {
 
             rss_feeds: parse_csv("RSS_FEEDS"),
             rss_max_items_per_feed: parse("RSS_MAX_ITEMS_PER_FEED", 20usize)?,
+
+            job_sources: {
+                let v = parse_csv("JOB_SOURCES");
+                if v.is_empty() {
+                    vec!["remoteok".into(), "arbeitnow".into(), "remotive".into()]
+                } else {
+                    v.into_iter().map(|s| s.to_lowercase()).collect()
+                }
+            },
+            job_keywords: parse_csv("JOB_KEYWORDS"),
+            job_exclude_keywords: parse_csv("JOB_EXCLUDE_KEYWORDS"),
+            job_locations: parse_csv("JOB_LOCATIONS"),
+            job_max_per_poll: parse("JOB_MAX_PER_POLL", 10usize)?,
 
             interval_github_seconds: parse("INTERVAL_GITHUB_SECONDS", 900)?,
             interval_rss_seconds: parse("INTERVAL_RSS_SECONDS", 1800)?,

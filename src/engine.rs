@@ -71,6 +71,13 @@ impl Engine {
             Arc::new(JobsAgent {
                 enabled: self.config.enable_jobs,
                 interval_seconds: self.config.interval_jobs_seconds,
+                sources: self.config.job_sources.clone(),
+                filter: crate::agents::jobs::JobFilter {
+                    keywords: self.config.job_keywords.clone(),
+                    exclude_keywords: self.config.job_exclude_keywords.clone(),
+                    locations: self.config.job_locations.clone(),
+                },
+                max_per_poll: self.config.job_max_per_poll,
             }),
         ]
     }
