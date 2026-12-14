@@ -49,6 +49,7 @@ pub struct Config {
 
     pub github_token: Option<String>,
     pub github_repos: Vec<String>,
+    pub github_max_releases_per_poll: usize,
 
     pub rss_feeds: Vec<String>,
     pub rss_max_items_per_feed: usize,
@@ -87,6 +88,7 @@ impl Config {
 
             github_token: opt("GITHUB_TOKEN"),
             github_repos: parse_csv("GITHUB_REPOS"),
+            github_max_releases_per_poll: parse("GITHUB_MAX_RELEASES_PER_POLL", 5usize)?,
 
             rss_feeds: parse_csv("RSS_FEEDS"),
             rss_max_items_per_feed: parse("RSS_MAX_ITEMS_PER_FEED", 20usize)?,

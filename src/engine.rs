@@ -65,6 +65,8 @@ impl Engine {
                 enabled: self.config.enable_github,
                 interval_seconds: self.config.interval_github_seconds,
                 repos: self.config.github_repos.clone(),
+                token: self.config.github_token.clone(),
+                max_releases_per_poll: self.config.github_max_releases_per_poll,
             }),
             Arc::new(JobsAgent {
                 enabled: self.config.enable_jobs,
@@ -384,11 +386,18 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
         },
         "/status" => {
             let pending = repositories::count_pending_notifications(db).await.unwrap_or(-1);
+            let health_line = match repositories::get_worker_state(db, "health", "snapshot").await {
+                Ok(Some(json)) => serde_json::from_str::<crate::monitoring::health::HealthSnapshot>(&json)
+                    .map(|s| s.to_status_line())
+                    .unwrap_or_else(|_| "Health: n/a".to_string()),
+                _ => "Health: n/a (no snapshot yet)".to_string(),
+            };
             let map = state.lock().await;
             let mut lines = vec![
                 format!("Node: {}", node_name),
                 format!("Workers: {}", map.len()),
                 format!("Pending notifications: {}", pending),
+                health_line,
             ];
             let mut workers: Vec<String> = map
                 .iter()
