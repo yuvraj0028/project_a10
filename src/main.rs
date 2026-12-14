@@ -32,6 +32,13 @@ async fn main() -> Result<()> {
 
     let db = storage::sqlite::connect(&config.db_path).await?;
     storage::sqlite::migrate(&db).await?;
+    match storage::sqlite::check_integrity(&db).await {
+        Ok(true) => tracing::info!("database integrity ok"),
+        Ok(false) => {
+            tracing::error!("database integrity check FAILED at startup (see health agent /status)")
+        }
+        Err(e) => tracing::warn!(error = %e, "database integrity check could not run at startup"),
+    }
     tracing::info!("database ready");
 
     let engine = Engine::new(config, db);

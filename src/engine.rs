@@ -122,6 +122,15 @@ impl Engine {
             tracing::warn!(count = reset, "reset stale running agent states from previous run");
         }
 
+        // Recovery visibility: pending notifications are replayed by the dispatcher.
+        match repositories::count_pending_notifications(&self.db).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(pending = n, "pending notifications from previous run will be delivered")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "failed to count pending notifications at startup"),
+        }
+
         // Seed in-memory + DB state so status reflects configured workers on boot.
         {
             let mut map = self.state.lock().await;

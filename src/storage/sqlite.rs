@@ -37,3 +37,16 @@ pub async fn migrate(pool: &DbPool) -> Result<()> {
         .context("failed to run sqlite migrations")?;
     Ok(())
 }
+
+/// Quick integrity check at startup. Returns Ok(true) when SQLite reports "ok".
+/// Failures are logged by the caller, not fatal: the node should still try to run
+/// (health agent will surface DB problems), but operators get an early warning.
+pub async fn check_integrity(pool: &DbPool) -> Result<bool> {
+    use sqlx::Row;
+    let row = sqlx::query("PRAGMA integrity_check")
+        .fetch_one(pool)
+        .await
+        .context("integrity_check query failed")?;
+    let first_col: String = row.get(0);
+    Ok(first_col.eq_ignore_ascii_case("ok"))
+}
