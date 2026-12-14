@@ -14,9 +14,9 @@ AI summaries, and delivers alerts plus remote control through a Telegram bot.
 
 | Worker | What it does | Default interval |
 |---|---|---|
-| **RSS** | Polls configured feeds (RSS/Atom/JSON), detects new articles | 30 min |
-| **GitHub** | Watches releases of configured repositories | 15 min |
-| **Jobs** | Finds new postings from official public APIs (RemoteOK, Arbeitnow, Remotive) with keyword/exclude/location filters | 30 min |
+| **RSS** | Polls configured feeds (RSS/Atom/JSON), detects new articles | 60 min |
+| **GitHub** | Watches releases of configured repositories | 30 min |
+| **Jobs** | Finds new postings from official public APIs (RemoteOK, Arbeitnow, Remotive) with keyword/exclude/location filters | 60 min |
 | **Health** | DB + network probes, memory (`/proc/meminfo`), battery (Termux:API/sysfs); alerts only on state transitions | 5 min |
 
 Cross-cutting behaviour:

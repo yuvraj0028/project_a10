@@ -118,9 +118,9 @@ impl Config {
             job_locations: parse_csv("JOB_LOCATIONS"),
             job_max_per_poll: parse("JOB_MAX_PER_POLL", 10usize)?,
 
-            interval_github_seconds: parse("INTERVAL_GITHUB_SECONDS", 900)?,
-            interval_rss_seconds: parse("INTERVAL_RSS_SECONDS", 1800)?,
-            interval_jobs_seconds: parse("INTERVAL_JOBS_SECONDS", 1800)?,
+            interval_github_seconds: parse("INTERVAL_GITHUB_SECONDS", 1800)?,
+            interval_rss_seconds: parse("INTERVAL_RSS_SECONDS", 3600)?,
+            interval_jobs_seconds: parse("INTERVAL_JOBS_SECONDS", 3600)?,
             interval_health_seconds: parse("INTERVAL_HEALTH_SECONDS", 300)?,
 
             enable_github: parse("ENABLE_GITHUB", true)?,
