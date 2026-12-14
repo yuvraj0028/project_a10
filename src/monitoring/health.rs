@@ -33,12 +33,12 @@ impl HealthSnapshot {
             .map(|b| format!("{b}%"))
             .unwrap_or_else(|| "n/a".to_string());
         format!(
-            "Health: db={} network={} memory={} battery={} at {}",
+            "db={} · network={} · memory={} · battery={} · checked {}",
             if self.db_ok { "ok" } else { "DOWN" },
             if self.network_ok { "ok" } else { "DOWN" },
             mem,
             bat,
-            self.checked_at.to_rfc3339()
+            self.checked_at.format("%Y-%m-%d %H:%M UTC")
         )
     }
 }

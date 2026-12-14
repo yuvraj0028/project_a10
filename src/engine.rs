@@ -341,7 +341,7 @@ async fn run_telegram_command_loop(
 
             if !tg.is_authorized(from_id, from_username) {
                 tracing::warn!(from_id = from_id, chat_id = chat_id, "ignored unauthorized telegram command");
-                let _ = tg.send_message(chat_id, "Unauthorized.").await;
+                let _ = tg.send_message(chat_id, "⛔ Unauthorized.").await;
                 continue;
             }
 
@@ -369,116 +369,54 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
     // Telegram may send /cmd@botname
     let cmd = raw_cmd.split('@').next().unwrap_or("").trim();
     match cmd {
-        "/start" | "/help" => {
-            "A10 Node commands:\n/status - node and worker status\n/agents - list workers\n/digest - latest events\n/cost - ai usage\n/pause <name> - pause worker\n/resume <name> - resume worker\n/help - this message".to_string()
-        }
+        "/start" | "/help" => crate::notifications::format::HELP_TEXT.to_string(),
         "/cost" => match repositories::ai_usage_stats(db).await {
-            Ok(s) => format!(
-                "AI usage\nCalls: {}\nInput tokens: {}\nOutput tokens: {}\nLast model: {}",
-                s.calls,
-                s.input_tokens,
-                s.output_tokens,
-                if s.last_model.is_empty() { "n/a" } else { &s.last_model }
-            ),
-            Err(e) => format!("Failed to read ai usage: {e}"),
+            Ok(s) => crate::notifications::format::format_cost(&s),
+            Err(e) => format!("⚠️ Failed to read AI usage: {e}"),
         },
         "/digest" => match repositories::recent_events(db, 10).await {
-            Ok(events) if !events.is_empty() => {
-                let mut lines = vec!["Latest events:".to_string()];
-                for ev in events {
-                    lines.push(format!(
-                        "- [{}][{}] {}",
-                        ev.priority.to_uppercase(),
-                        ev.source,
-                        ev.title
-                    ));
-                }
-                lines.join("\n")
-            }
-            Ok(_) => "No events recorded yet.".to_string(),
-            Err(e) => format!("Failed to read events: {e}"),
+            Ok(events) => crate::notifications::format::format_digest(&events),
+            Err(e) => format!("⚠️ Failed to read events: {e}"),
         },
         "/status" => {
             let pending = repositories::count_pending_notifications(db).await.unwrap_or(-1);
-            let health_line = match repositories::get_worker_state(db, "health", "snapshot").await {
-                Ok(Some(json)) => serde_json::from_str::<crate::monitoring::health::HealthSnapshot>(&json)
-                    .map(|s| s.to_status_line())
-                    .unwrap_or_else(|_| "Health: n/a".to_string()),
-                _ => "Health: n/a (no snapshot yet)".to_string(),
+            let health = match repositories::get_worker_state(db, "health", "snapshot").await {
+                Ok(Some(json)) => {
+                    serde_json::from_str::<crate::monitoring::health::HealthSnapshot>(&json).ok()
+                }
+                _ => None,
             };
             let map = state.lock().await;
-            let mut lines = vec![
-                format!("Node: {}", node_name),
-                format!("Workers: {}", map.len()),
-                format!("Pending notifications: {}", pending),
-                health_line,
-            ];
-            let mut workers: Vec<String> = map
-                .iter()
-                .map(|(name, info)| {
-                    format!(
-                        "- {}: {} (every {}s)",
-                        name,
-                        info.last_status.as_str(),
-                        info.interval_seconds
-                    )
-                })
-                .collect();
-            workers.sort();
-            lines.extend(workers);
-            lines.join("\n")
+            let workers: Vec<(String, AgentInfo)> =
+                map.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
+            crate::notifications::format::format_status(node_name, pending, health.as_ref(), &workers)
         }
         "/agents" => {
             let map = state.lock().await;
-            if map.is_empty() {
-                return "No workers registered.".to_string();
-            }
-            let mut lines: Vec<String> = map
-                .iter()
-                .map(|(name, info)| {
-                    let last = info
-                        .last_execution
-                        .map(|t| t.to_rfc3339())
-                        .unwrap_or_else(|| "never".to_string());
-                    let err = info.last_error.clone().unwrap_or_default();
-                    format!(
-                        "- {} | enabled={} | status={} | interval={}s | last={}{}",
-                        name,
-                        info.enabled,
-                        info.last_status.as_str(),
-                        info.interval_seconds,
-                        last,
-                        if err.is_empty() {
-                            "".to_string()
-                        } else {
-                            format!(" | err={}", err)
-                        }
-                    )
-                })
-                .collect();
-            lines.sort();
-            lines.join("\n")
+            let workers: Vec<(String, AgentInfo)> =
+                map.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
+            crate::notifications::format::format_agents(&workers)
         }
         "/pause" => {
             let Some(name) = parts.get(1) else {
-                return "Usage: /pause <worker>".to_string();
+                return "⚠️ Usage: /pause <worker>\nExample: /pause github".to_string();
             };
             set_worker_enabled(state, db, name, false).await
         }
         "/resume" => {
             let Some(name) = parts.get(1) else {
-                return "Usage: /resume <worker>".to_string();
+                return "⚠️ Usage: /resume <worker>\nExample: /resume github".to_string();
             };
             set_worker_enabled(state, db, name, true).await
         }
-        _ => "Unknown command. Use /help.".to_string(),
+        _ => "❓ Unknown command. Send /help to see what's available.".to_string(),
     }
 }
 
 async fn set_worker_enabled(state: &SharedAgentState, db: &DbPool, name: &str, enabled: bool) -> String {
     let mut map = state.lock().await;
     let Some(info) = map.get_mut(name) else {
-        return format!("Unknown worker: {}", name);
+        return format!("❓ Unknown worker: {name}. Send /agents to list workers.");
     };
     info.enabled = enabled;
     info.last_status = if enabled {
@@ -490,9 +428,9 @@ async fn set_worker_enabled(state: &SharedAgentState, db: &DbPool, name: &str, e
     drop(map);
     let _ = repositories::upsert_agent_state(db, &snapshot).await;
     if enabled {
-        format!("Worker '{}' resumed.", name)
+        format!("▶️ Worker '{name}' resumed.")
     } else {
-        format!("Worker '{}' paused.", name)
+        format!("⏸️ Worker '{name}' paused.")
     }
 }
 

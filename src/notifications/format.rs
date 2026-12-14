@@ -1,4 +1,6 @@
-use crate::storage::repositories::StoredEvent;
+use crate::models::agent::{AgentInfo, AgentStatus};
+use crate::monitoring::health::HealthSnapshot;
+use crate::storage::repositories::{AiUsageStats, StoredEvent};
 
 struct Enrichment {
     summary: Option<String>,
@@ -154,6 +156,170 @@ pub fn format_event_notification(ev: &StoredEvent) -> String {
     lines.join("\n")
 }
 
+// ---------------------------------------------------------------------------
+// Command reply formatting (/help, /status, /agents, /digest, /cost)
+// ---------------------------------------------------------------------------
+
+pub const HELP_TEXT: &str = "👋 A10 Node — commands\n\n\
+📊 /status — node & worker status\n\
+🤖 /agents — worker details\n\
+📰 /digest — latest events\n\
+💰 /cost — AI usage\n\
+⏸️ /pause <worker> — pause a worker\n\
+▶️ /resume <worker> — resume a worker\n\
+❓ /help — this message";
+
+pub fn humanize_interval(secs: u64) -> String {
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub fn humanize_number(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+fn status_emoji(status: &AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Idle => "🟢",
+        AgentStatus::Running => "🔄",
+        AgentStatus::Paused => "⏸️",
+        AgentStatus::Error => "🔴",
+    }
+}
+
+pub fn source_emoji(source: &str) -> &'static str {
+    match source {
+        "rss" => "📰",
+        "github" => "🚀",
+        "jobs" => "💼",
+        "health" => "🩺",
+        _ => "🔔",
+    }
+}
+
+fn sorted_workers(workers: &[(String, AgentInfo)]) -> Vec<&(String, AgentInfo)> {
+    let mut v: Vec<&(String, AgentInfo)> = workers.iter().collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+pub fn format_status(
+    node_name: &str,
+    pending: i64,
+    health: Option<&HealthSnapshot>,
+    workers: &[(String, AgentInfo)],
+) -> String {
+    let mut lines: Vec<String> = vec![
+        "📊 A10 status".to_string(),
+        format!("Node: {node_name}"),
+        format!("Workers: {}", workers.len()),
+        format!("Pending notifications: {}", humanize_number(pending)),
+        String::new(),
+        "🩺 Health".to_string(),
+        match health {
+            Some(h) => h.to_status_line(),
+            None => "n/a (no snapshot yet)".to_string(),
+        },
+        String::new(),
+        "🤖 Workers".to_string(),
+    ];
+    for (name, info) in sorted_workers(workers) {
+        lines.push(format!(
+            "{} {} — {} · every {}",
+            status_emoji(&info.last_status),
+            name,
+            info.last_status.as_str(),
+            humanize_interval(info.interval_seconds)
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_agents(workers: &[(String, AgentInfo)]) -> String {
+    if workers.is_empty() {
+        return "🤖 Workers\n\nNo workers registered.".to_string();
+    }
+    let mut lines: Vec<String> = vec!["🤖 Workers".to_string()];
+    for (name, info) in sorted_workers(workers) {
+        lines.push(String::new());
+        lines.push(format!("{} {}", status_emoji(&info.last_status), name));
+        let enabled = if info.enabled { "enabled" } else { "disabled" };
+        lines.push(format!(
+            "Status: {} · {} · every {}",
+            info.last_status.as_str(),
+            enabled,
+            humanize_interval(info.interval_seconds)
+        ));
+        let last = info
+            .last_execution
+            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| "never".to_string());
+        lines.push(format!("Last run: {last}"));
+        if let Some(err) = &info.last_error {
+            if !err.is_empty() {
+                lines.push(format!("Last error: {err}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn format_digest(events: &[StoredEvent]) -> String {
+    if events.is_empty() {
+        return "📰 Latest events\n\nNo events recorded yet.".to_string();
+    }
+    let mut lines: Vec<String> = vec!["📰 Latest events".to_string(), String::new()];
+    for ev in events {
+        lines.push(format!(
+            "• {} {} — {} priority · via {}",
+            source_emoji(&ev.source),
+            ev.title,
+            capitalize(&ev.priority),
+            ev.source
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_cost(stats: &AiUsageStats) -> String {
+    format!(
+        "💰 AI usage\n\nCalls: {}\nInput tokens: {}\nOutput tokens: {}\nLast model: {}",
+        humanize_number(stats.calls),
+        humanize_number(stats.input_tokens),
+        humanize_number(stats.output_tokens),
+        if stats.last_model.is_empty() { "n/a" } else { &stats.last_model }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +413,78 @@ mod tests {
         ));
         assert!(out.starts_with("⚠️ Health alert"));
         assert_eq!(out.matches("Health: battery").count(), 1, "got:\n{out}");
+    }
+
+    #[test]
+    fn humanizes_interval_and_number() {
+        assert_eq!(humanize_interval(300), "5m");
+        assert_eq!(humanize_interval(1800), "30m");
+        assert_eq!(humanize_interval(3600), "1h");
+        assert_eq!(humanize_interval(5400), "1h 30m");
+        assert_eq!(humanize_interval(45), "45s");
+        assert_eq!(humanize_number(1234567), "1,234,567");
+        assert_eq!(humanize_number(0), "0");
+    }
+
+    #[test]
+    fn formats_status_and_agents() {
+        use crate::models::agent::AgentStatus;
+        let mut gh = AgentInfo::new("github", true, 1800);
+        gh.last_status = AgentStatus::Idle;
+        let mut rss = AgentInfo::new("rss", true, 3600);
+        rss.last_status = AgentStatus::Error;
+        rss.last_error = Some("feed timeout".to_string());
+        let workers = vec![("rss".to_string(), rss), ("github".to_string(), gh)];
+
+        let health = HealthSnapshot {
+            checked_at: chrono::Utc::now(),
+            db_ok: true,
+            network_ok: true,
+            mem_used_percent: Some(42),
+            battery_percent: Some(79),
+        };
+        let status = format_status("a10", 0, Some(&health), &workers);
+        assert!(status.contains("📊 A10 status"), "got:\n{status}");
+        assert!(status.contains("🩺 Health"));
+        assert!(status.contains("db=ok · network=ok · memory=42% · battery=79%"));
+        assert!(status.contains("🟢 github — idle · every 30m"));
+        assert!(status.contains("🔴 rss — error · every 1h"));
+        assert!(!status.contains("1800s"));
+
+        let agents = format_agents(&workers);
+        assert!(agents.contains("🤖 Workers"));
+        assert!(agents.contains("Last error: feed timeout"));
+        assert!(agents.contains("enabled · every 30m"));
+
+        let none_status = format_status("a10", 3, None, &[]);
+        assert!(none_status.contains("n/a (no snapshot yet)"));
+        assert!(none_status.contains("Pending notifications: 3"));
+    }
+
+    #[test]
+    fn formats_digest_cost_and_help() {
+        let events = vec![
+            ev("rss", "new_article", "Post A", "d", "high", None),
+            ev("github", "new_release", "o/r released v1", "d", "medium", None),
+        ];
+        let digest = format_digest(&events);
+        assert!(digest.contains("📰 Latest events"));
+        assert!(digest.contains("📰 Post A — High priority · via rss"));
+        assert!(digest.contains("🚀 o/r released v1 — Medium priority · via github"));
+        assert!(format_digest(&[]).contains("No events recorded yet."));
+
+        let cost = format_cost(&AiUsageStats {
+            calls: 1234,
+            input_tokens: 56789,
+            output_tokens: 1011,
+            last_model: "allam-2-7b".to_string(),
+        });
+        assert!(cost.contains("💰 AI usage"));
+        assert!(cost.contains("Calls: 1,234"));
+        assert!(cost.contains("Input tokens: 56,789"));
+
+        assert!(HELP_TEXT.contains("/status"));
+        assert!(HELP_TEXT.contains("/pause"));
     }
 
     #[test]
