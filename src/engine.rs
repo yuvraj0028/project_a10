@@ -668,6 +668,36 @@ pub fn voice_to_command(transcript: &str) -> String {
     transcript.trim().to_string()
 }
 
+/// Transcribe-ready voice bytes: convert the downloaded note to WAV via a
+/// temp file (same pipeline as /record) when ffmpeg is available; otherwise
+/// upload the original (Telegram voice .ogg/opus is accepted natively).
+/// Temp files are always cleaned up.
+async fn prepare_voice_bytes(bytes: &[u8], file_name: &str, ctx: &CommandCtx) -> (Vec<u8>, String) {
+    if !crate::device::command_exists("ffmpeg") {
+        return (bytes.to_vec(), file_name.to_string());
+    }
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ogg".to_string());
+    let ts = Utc::now().timestamp();
+    let tmp_path = std::path::PathBuf::from(&ctx.record_dir).join(format!("voice-{ts}.{ext}"));
+    let wav_path = tmp_path.with_extension("wav");
+    let converted = async {
+        tokio::fs::create_dir_all(&ctx.record_dir).await.ok();
+        tokio::fs::write(&tmp_path, bytes).await.ok()?;
+        crate::device::convert_to_wav(&tmp_path, &wav_path).await.ok()?;
+        tokio::fs::read(&wav_path).await.ok().filter(|w| !w.is_empty())
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    let _ = tokio::fs::remove_file(&wav_path).await;
+    match converted {
+        Some(wav) => (wav, "voice.wav".to_string()),
+        None => (bytes.to_vec(), file_name.to_string()),
+    }
+}
+
 async fn handle_voice(
     tg: &TelegramNotifier,
     voice: &crate::notifications::telegram::TgVoice,
@@ -689,10 +719,17 @@ async fn handle_voice(
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_else(|| "ogg".into());
     let file_name = format!("voice.{ext}");
-    let transcript = match tokio::time::timeout(Duration::from_secs(90), ai.transcribe(&bytes, &file_name)).await {
+    let (upload_bytes, upload_name) = prepare_voice_bytes(&bytes, &file_name, ctx).await;
+    let transcript = match tokio::time::timeout(Duration::from_secs(90), ai.transcribe(&upload_bytes, &upload_name)).await {
         Ok(Ok(t)) => t,
-        Ok(Err(e)) => return format!("🎙️ Transcription failed: {e}"),
-        Err(_) => return "🎙️ Transcription timed out.".into(),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "groq transcription failed for voice note");
+            return format!("🎙️ Transcription failed: {e}");
+        }
+        Err(_) => {
+            tracing::warn!("groq transcription timed out for voice note");
+            return "🎙️ Transcription timed out.".into();
+        }
     };
     let cmd = voice_to_command(&transcript);
     if cmd == transcript.trim() && !cmd.starts_with('/') {
@@ -1233,25 +1270,53 @@ async fn prepare_transcription_bytes(path: &std::path::Path) -> Result<(Vec<u8>,
         return Err("ffmpeg not found in PATH — run: pkg install -y ffmpeg".to_string());
     }
     let wav_path = path.with_extension("wav");
-    crate::device::convert_to_wav(path, &wav_path)
-        .await
-        .map_err(|e| format!("ffmpeg conversion failed: {e}"))?;
-    let wav = tokio::fs::read(&wav_path)
-        .await
-        .map_err(|e| format!("could not read converted wav: {e}"))?;
-    let _ = tokio::fs::remove_file(&wav_path).await;
-    if wav.is_empty() {
-        return Err("ffmpeg produced an empty wav (recording may not have finalized)".to_string());
+    // The moov index only appears when the recorder finalizes on stop, which
+    // can lag the CLI exit by seconds. Retry conversion for ~10s instead of
+    // failing (or worse, uploading the raw container) on the first attempt.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut last_err = String::from("unknown conversion error");
+    loop {
+        match crate::device::convert_to_wav(path, &wav_path).await {
+            Ok(()) => {
+                match tokio::fs::read(&wav_path).await {
+                    Ok(wav) if !wav.is_empty() => {
+                        let _ = tokio::fs::remove_file(&wav_path).await;
+                        return Ok((wav, "recording.wav".to_string()));
+                    }
+                    Ok(_) => last_err = "ffmpeg produced an empty wav".to_string(),
+                    Err(e) => last_err = format!("could not read converted wav: {e}"),
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+        let _ = tokio::fs::remove_file(&wav_path).await;
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tracing::debug!(error = %last_err, "recording not finalized yet; retrying conversion");
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Ok((wav, "recording.wav".to_string()))
+    Err(format!("ffmpeg conversion failed after ~10s of retries while the recording finalized: {last_err}"))
 }
 
-/// Stop termux-microphone-record gracefully: SIGINT is what Ctrl+C does in
-/// a terminal and lets the recorder finalize the audio container. SIGKILL
-/// leaves an unplayable file (missing moov/header) that neither ffmpeg nor
-/// Whisper can use. Falls back to kill after 5s.
+/// Stop termux-microphone-record properly: the spawned child is a bash
+/// wrapper around a libexec client, so signals to its PID alone don't reach
+/// the recorder in the Termux:API app. The wrapper's own `-q` command tells
+/// the app to stop AND finalize the container (write the moov index).
+/// Only if that fails do we escalate SIGINT -> SIGTERM -> SIGKILL.
 async fn stop_recording_process(child: &mut tokio::process::Child) {
-    // Staged: SIGINT (graceful finalize) -> SIGTERM -> SIGKILL.
+    let quit = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("termux-microphone-record").arg("-q").output(),
+    )
+    .await;
+    if let Err(e) = &quit {
+        tracing::warn!(error = %e, "termux-microphone-record -q failed/timed out; falling back to signals");
+    }
+    if matches!(tokio::time::timeout(Duration::from_secs(10), child.wait()).await, Ok(Ok(_))) {
+        return;
+    }
+    tracing::warn!("recorder still running after -q; escalating to signals");
     if let Some(pid) = child.id() {
         for signal in ["-INT", "-TERM"] {
             let _ = tokio::time::timeout(
@@ -1314,9 +1379,13 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     let transcript = match tokio::time::timeout(Duration::from_secs(120), ai.transcribe(&upload_bytes, &upload_name)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
-            return format!("⚠️ Transcription failed: {e}\nAudio kept at {} ({} KB). If ffmpeg isn't installed, run: pkg install ffmpeg", active.path.display(), bytes.len() / 1024);
+            tracing::warn!(error = %e, "groq transcription failed for recording");
+            return format!("⚠️ Transcription failed: {e}\nAudio kept at {} ({} KB).", active.path.display(), bytes.len() / 1024);
         }
-        Err(_) => return format!("⚠️ Transcription timed out. Audio kept at {}.", active.path.display()),
+        Err(_) => {
+            tracing::warn!("groq transcription timed out for recording");
+            return format!("⚠️ Transcription timed out. Audio kept at {}.", active.path.display());
+        }
     };
     let _ = tokio::fs::remove_file(&active.path).await; // privacy: delete after transcription
     let capped_transcript: String = transcript.chars().take(6000).collect();
