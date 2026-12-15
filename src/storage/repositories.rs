@@ -648,7 +648,7 @@ pub struct SensorStats {
 pub async fn sensor_stats_since(pool: &DbPool, days: i64) -> Result<Vec<SensorStats>> {
     let modifier = format!("-{} days", days.max(1));
     let rows = sqlx::query(
-        r#"SELECT kind, COUNT(*) as c, AVG(value) as avg_v, MIN(value) as min_v, MAX(value) as max_v
+        r#"SELECT kind, COUNT(*) as c, CAST(AVG(value) AS REAL) as avg_v, CAST(MIN(value) AS REAL) as min_v, CAST(MAX(value) AS REAL) as max_v
            FROM sensor_samples WHERE created_at >= datetime('now', ?1) GROUP BY kind ORDER BY kind"#,
     )
     .bind(&modifier)
@@ -697,10 +697,12 @@ pub async fn insert_transaction_if_new(
 /// (debit_total, credit_total, count) over the last `days`.
 pub async fn transaction_totals_since(pool: &DbPool, days: i64) -> Result<(f64, f64, i64)> {
     let modifier = format!("-{} days", days.max(1));
+    // CAST AS REAL: COALESCE(...,0) yields INTEGER 0 for empty ranges, and
+    // sqlx refuses to decode INTEGER as f64 (that mismatch panicked a worker).
     let row = sqlx::query(
         r#"SELECT
-             COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END), 0) as deb,
-             COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE 0 END), 0) as cred,
+             CAST(COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END), 0) AS REAL) as deb,
+             CAST(COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE 0 END), 0) AS REAL) as cred,
              COUNT(*) as c
            FROM transactions WHERE created_at >= datetime('now', ?1)"#,
     )
@@ -721,7 +723,7 @@ pub struct RecurringMerchant {
 pub async fn recurring_merchants(pool: &DbPool, days: i64, limit: i64) -> Result<Vec<RecurringMerchant>> {
     let modifier = format!("-{} days", days.max(1));
     let rows = sqlx::query(
-        r#"SELECT merchant, COUNT(*) as c, COALESCE(SUM(amount),0) as total
+        r#"SELECT merchant, COUNT(*) as c, CAST(COALESCE(SUM(amount),0) AS REAL) as total
            FROM transactions
            WHERE direction='debit' AND merchant IS NOT NULL AND merchant != ''
              AND created_at >= datetime('now', ?1)
@@ -835,6 +837,42 @@ mod tests {
     use crate::models::event::{Event, Priority};
     use crate::storage::sqlite;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn transaction_totals_empty_and_populated() {
+        // Regression: empty range made COALESCE(...,0) an INTEGER, which
+        // sqlx refused to decode as f64 and panicked (killing a worker).
+        let path: PathBuf = std::env::temp_dir().join(format!("a10-tx-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pool = sqlite::connect(&path).await.unwrap();
+        sqlite::migrate(&pool).await.unwrap();
+
+        let (deb, cred, cnt) = transaction_totals_since(&pool, 7).await.unwrap();
+        assert_eq!((deb, cred, cnt), (0.0, 0.0, 0));
+        assert!(recurring_merchants(&pool, 30, 5).await.unwrap().is_empty());
+        assert!(sensor_stats_since(&pool, 7).await.unwrap().is_empty());
+
+        assert!(insert_transaction_if_new(&pool, "h1", 1234.50, "debit", Some("AMAZON"), Some(5678.90), Some("BANK"), "raw1").await.unwrap());
+        assert!(insert_transaction_if_new(&pool, "h2", 25000.0, "credit", Some("EMPLOYER"), None, Some("BANK"), "raw2").await.unwrap());
+        assert!(insert_transaction_if_new(&pool, "h3", 100.0, "debit", Some("AMAZON"), None, Some("BANK"), "raw3").await.unwrap());
+        // Duplicate hash does not double-count.
+        assert!(!insert_transaction_if_new(&pool, "h1", 1234.50, "debit", Some("AMAZON"), None, Some("BANK"), "raw1").await.unwrap());
+
+        let (deb, cred, cnt) = transaction_totals_since(&pool, 7).await.unwrap();
+        assert_eq!(cnt, 3);
+        assert!((deb - 1334.50).abs() < 0.01);
+        assert_eq!(cred, 25000.0);
+
+        let recurring = recurring_merchants(&pool, 30, 5).await.unwrap();
+        assert_eq!(recurring.len(), 1);
+        assert_eq!(recurring[0].merchant, "AMAZON");
+        assert_eq!(recurring[0].count, 2);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
 
     #[tokio::test]
     async fn prune_deletes_only_old_rows() {

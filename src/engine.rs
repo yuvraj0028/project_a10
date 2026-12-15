@@ -547,20 +547,36 @@ async fn run_telegram_command_loop(
                 }
             }
 
-            let reply: Option<String> = if let Some(text) = &msg.text {
-                Some(handle_command_ctx(text, &node_name, &db, &state, &cmd_ctx).await)
-            } else if let Some(voice) = &msg.voice {
-                Some(handle_voice(&tg, voice, &node_name, &db, &state, &cmd_ctx).await)
-            } else if let Some(photos) = &msg.photo {
-                if !photos.is_empty() {
-                    Some(handle_photo(&tg, photos, &node_name, &db, &cmd_ctx).await)
+            // Isolate panics in command handling: one bad DB decode must not
+            // kill the whole command loop (that previously killed the bot).
+            let (text_c, voice_c, photos_c, doc_c) =
+                (msg.text.clone(), msg.voice.clone(), msg.photo.clone(), msg.document.clone());
+            let (tg_c, db_c, state_c, node_c, ctx_c) =
+                (tg.clone(), db.clone(), state.clone(), node_name.clone(), cmd_ctx.clone());
+            let reply: Option<String> = match tokio::spawn(async move {
+                if let Some(text) = &text_c {
+                    Some(handle_command_ctx(text, &node_c, &db_c, &state_c, &ctx_c).await)
+                } else if let Some(voice) = &voice_c {
+                    Some(handle_voice(&tg_c, voice, &node_c, &db_c, &state_c, &ctx_c).await)
+                } else if let Some(photos) = &photos_c {
+                    if !photos.is_empty() {
+                        Some(handle_photo(&tg_c, photos, &node_c, &db_c, &ctx_c).await)
+                    } else {
+                        None
+                    }
+                } else if let Some(doc) = &doc_c {
+                    Some(handle_document(&tg_c, doc, &db_c, &ctx_c).await)
                 } else {
                     None
                 }
-            } else if let Some(doc) = &msg.document {
-                Some(handle_document(&tg, doc, &db, &cmd_ctx).await)
-            } else {
-                None
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!(error = %e, "telegram command handling panicked (isolated)");
+                    Some("⚠️ Internal error while handling that — the node is still running. It's logged; try again or /status.".to_string())
+                }
             };
 
             if let Some(reply) = reply {

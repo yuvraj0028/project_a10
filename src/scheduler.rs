@@ -64,7 +64,14 @@ pub fn spawn_worker(
             }
 
             let started = std::time::Instant::now();
-            let result = worker.tick(&ctx).await;
+            // Isolate panics: a tick that panics (e.g. a sqlx decode mismatch)
+            // must not kill this worker's loop permanently. Run it as a task
+            // and convert a JoinError into the normal error/backoff path.
+            let (worker_c, ctx_c) = (worker.clone(), ctx.clone());
+            let result = match tokio::spawn(async move { worker_c.tick(&ctx_c).await }).await {
+                Ok(r) => r,
+                Err(e) => Err(anyhow::anyhow!("worker tick panicked: {e}")),
+            };
             let elapsed_ms = started.elapsed().as_millis() as i64;
 
             let mut map = state.lock().await;
@@ -91,8 +98,17 @@ pub fn spawn_worker(
                         budget.reset_tick().await;
                     }
                     for event in events {
-                        if let Err(e) = process_event(&db, event, &ai).await {
-                            tracing::error!(worker = %name, error = %e, "event processing failed");
+                        // Same isolation for the event pipeline.
+                        let (db_c, ai_c) = (db.clone(), ai.clone());
+                        let processed = tokio::spawn(async move { process_event(&db_c, event, &ai_c).await }).await;
+                        match processed {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::error!(worker = %name, error = %e, "event processing failed");
+                            }
+                            Err(e) => {
+                                tracing::error!(worker = %name, error = %e, "event processing panicked");
+                            }
                         }
                     }
                 }
