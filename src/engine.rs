@@ -1274,7 +1274,7 @@ async fn prepare_transcription_bytes(path: &std::path::Path) -> Result<(Vec<u8>,
     // can lag the CLI exit by seconds. Retry conversion for ~10s instead of
     // failing (or worse, uploading the raw container) on the first attempt.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut last_err = String::from("unknown conversion error");
+    let mut last_err: String;
     loop {
         match crate::device::convert_to_wav(path, &wav_path).await {
             Ok(()) => {
