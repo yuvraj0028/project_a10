@@ -23,6 +23,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
+# Tuned for fast rebuilds on the A10s (weak cores, 2 GB RAM): codegen-units=1
+# and LTO serialise most of the final-crate compile/link. This app is I/O-bound,
+# so the runtime cost of losing them is negligible; binary grows ~10%.
+# For a smallest-size final build, temporarily restore codegen-units = 1 and
+# lto = "thin". If the phone OOMs during build, use fewer units:
+#   RUSTFLAGS="-C codegen-units=2" cargo build --release
+lto = false
+codegen-units = 8
 strip = true
