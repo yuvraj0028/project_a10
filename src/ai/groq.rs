@@ -8,6 +8,9 @@ use tokio::sync::Mutex;
 
 const GROQ_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_TRANSCRIBE_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+/// Vision model used when GROQ_VISION_MODEL is not set, so photo tools
+/// work on demand out of the box (override via env if your key lacks it).
+pub const DEFAULT_VISION_MODEL: &str = "meta-llama/llama-4-scout-17b-16e-instruct";
 const SYSTEM_PROMPT: &str = "You are a concise technical analyst for a personal automation node. \
 Reply ONLY in exactly this format:\nCategory: <short category>\nRelevance: low|medium|high|critical\nSummary: <2-3 sentence summary, plain text>";
 const MAX_ATTEMPTS: u32 = 3;
@@ -54,7 +57,7 @@ impl GroqProvider {
             api_key,
             model,
             whisper_model: "whisper-large-v3-turbo".to_string(),
-            vision_model: None,
+            vision_model: Some(DEFAULT_VISION_MODEL.to_string()),
             chat_model: None,
             max_tokens: max_tokens.max(64),
             min_interval: Duration::from_millis(min_interval_ms),
@@ -68,7 +71,11 @@ impl GroqProvider {
     }
 
     pub fn with_vision_model(mut self, model: Option<String>) -> Self {
-        self.vision_model = model;
+        // None/empty keeps the built-in default (on-demand vision); an
+        // explicit env value overrides it.
+        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            self.vision_model = Some(m);
+        }
         self
     }
 
@@ -490,6 +497,17 @@ mod tests {
         assert_eq!(r2.text.as_deref(), Some("hello there"));
         assert!(r2.tool_calls.is_empty());
         assert_eq!(r2.model, "fb-model");
+    }
+
+    #[test]
+    fn vision_model_defaults_to_scout() {
+        let p = GroqProvider::new("k".into(), "m".into(), 5, 64, 0).unwrap();
+        assert_eq!(p.vision_model.as_deref(), Some(DEFAULT_VISION_MODEL));
+        let p2 = GroqProvider::new("k".into(), "m".into(), 5, 64, 0).unwrap().with_vision_model(None);
+        assert_eq!(p2.vision_model.as_deref(), Some(DEFAULT_VISION_MODEL));
+        let p3 = GroqProvider::new("k".into(), "m".into(), 5, 64, 0).unwrap()
+            .with_vision_model(Some("custom-vision".into()));
+        assert_eq!(p3.vision_model.as_deref(), Some("custom-vision"));
     }
 
     #[test]

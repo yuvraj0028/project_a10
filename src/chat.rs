@@ -93,7 +93,10 @@ pub fn tool_definitions() -> Vec<Value> {
             "name": {"type": "string"}
         }), &[]),
         tool("take_snapshot", "Capture a camera photo now and send it to the user.", json!({}), &[]),
-        tool("get_weather", "Latest weather snapshot near home (temperature, condition, rain chance, AQI), if available.", json!({}), &[]),
+        tool("get_weather", "Weather near HOME: latest stored snapshot, or a live fetch from the configured home coordinates. Use get_weather_for_place when the user names a different place.", json!({}), &[]),
+        tool("get_weather_for_place", "Live weather for a named place (e.g. 'Delhi, India', 'London'): geocodes the place and fetches current forecast + air quality on demand. Use whenever the user asks weather for a specific city/place.", json!({
+            "place": {"type": "string", "description": "City/place name, e.g. 'Delhi, India'"}
+        }), &["place"]),
         tool("get_lan_devices", "Devices seen on the home LAN (IP/MAC/last seen).", json!({}), &[]),
         tool("get_power", "Power-cut and ISP-outage summary for the last 7 days.", json!({}), &[]),
         tool("get_spend", "Money tracker summary from bank/UPI SMS (7d/30d totals, recurring debits).", json!({}), &[]),
@@ -317,6 +320,14 @@ async fn search_files_tool(query: &str, roots: &[PathBuf]) -> String {
 // Tool execution
 // ---------------------------------------------------------------------------
 
+fn http_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("a10-node/0.1")
+        .build()
+        .ok()
+}
+
 struct ToolEnv<'a> {
     db: &'a DbPool,
     state: &'a SharedAgentState,
@@ -518,30 +529,70 @@ async fn execute_tool(
         }
         "get_weather" => {
             let snap = repositories::get_worker_state(db, "weather", "snapshot").await.ok().flatten();
-            match snap.and_then(|j| serde_json::from_str::<Value>(&j).ok()) {
-                Some(v) => {
-                    let temp = v.get("temperature_c").and_then(|x| x.as_f64());
-                    let code = v.get("weather_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                    let desc = crate::agents::weather::weather_code_desc(code);
-                    let hi = v.get("temp_max_c").and_then(|x| x.as_f64()).map(|x| format!(" (hi {x:.0}°)")).unwrap_or_default();
-                    let rain = v.get("rain_prob_max_percent").and_then(|x| x.as_f64()).map(|x| format!(" · rain {x:.0}%")).unwrap_or_default();
-                    let aqi = v.get("aqi_us").and_then(|x| x.as_f64()).map(|x| format!(" · AQI {x:.0}")).unwrap_or_default();
-                    match temp {
-                        Some(t) => (format!("{t:.0}°C {desc}{hi}{rain}{aqi}"), none),
-                        None => ("Weather snapshot incomplete.".to_string(), none),
-                    }
-                }
-                None => ("No weather snapshot available yet (ENABLE_WEATHER may be off, or no coordinates set).".to_string(), none),
+            let stored = snap.and_then(|j| serde_json::from_str::<crate::agents::weather::WeatherReport>(&j).ok());
+            match stored {
+                Some(report) => (crate::agents::weather::format_report_summary("Home", &report), none),
+                None => match env.ctx.home_coords {
+                    Some((lat, lon)) => match http_client() {
+                        Some(http) => match crate::agents::weather::fetch_weather_for_coords(&http, lat, lon).await {
+                            Ok(report) => (crate::agents::weather::format_report_summary("Home", &report), none),
+                            Err(e2) => (format!("Couldn't fetch home weather live: {e2}"), none),
+                        },
+                        None => ("HTTP client unavailable.".to_string(), none),
+                    },
+                    None => (
+                        "No home weather available yet: no snapshot stored and no HOME_LATITUDE/HOME_LONGITUDE configured. If the user named a place, use get_weather_for_place instead."
+                            .to_string(),
+                        none,
+                    ),
+                },
             }
         }
-        "get_lan_devices" => match repositories::list_lan_devices(db, 15).await {
-            Ok(devices) => (format::format_lan(&devices), none),
-            Err(e) => (format!("Failed to read LAN devices: {e}"), none),
-        },
+        "get_weather_for_place" => {
+            let place = arg_str(&args, "place");
+            if place.is_empty() {
+                return ("get_weather_for_place needs a place (city name).".to_string(), none);
+            }
+            match http_client() {
+                Some(http) => match crate::agents::weather::fetch_weather_for_place(&http, &place).await {
+                    Ok((label, report)) => (
+                        crate::agents::weather::format_report_summary(&label, &report),
+                        none,
+                    ),
+                    Err(e2) => {
+                        tracing::warn!(error = %e2, place = %place, "chat weather place fetch failed");
+                        (format!("Couldn't fetch weather for '{place}': {e2}"), none)
+                    }
+                },
+                None => ("HTTP client unavailable.".to_string(), none),
+            }
+        }
+        "get_lan_devices" => {
+            // On-demand fresh scan so answers don't depend on the sentinel worker having run.
+            for entry in crate::device::arp_entries().await {
+                let _ = repositories::upsert_lan_device(db, &entry.ip, &entry.mac).await;
+            }
+            match repositories::list_lan_devices(db, 15).await {
+                Ok(devices) => (format::format_lan(&devices), none),
+                Err(e2) => (format!("Failed to read LAN devices: {e2}"), none),
+            }
+        }
         "get_power" => {
             let stats = repositories::sensor_stats_since(db, 7).await.unwrap_or_default();
             let new_lan = repositories::count_lan_devices_new_since(db, 7).await.unwrap_or(0);
-            (format::format_power(&stats, new_lan), none)
+            let bat = crate::device::battery_info().await;
+            let now_line = match bat.percentage {
+                Some(pct) => {
+                    let plugged = match bat.plugged {
+                        Some(true) => " · plugged in",
+                        Some(false) => " · on battery",
+                        None => "",
+                    };
+                    format!("Right now: battery {pct}%{plugged}\n\n")
+                }
+                None => String::new(),
+            };
+            (format!("{now_line}{}", format::format_power(&stats, new_lan)), none)
         }
         "get_spend" => {
             let t7 = repositories::transaction_totals_since(db, 7).await.unwrap_or((0.0, 0.0, 0));
@@ -681,7 +732,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
             .collect();
-        for required in ["get_status", "search_events", "create_reminder", "read_file", "search_files", "list_files", "take_snapshot", "get_spend"] {
+        for required in ["get_status", "search_events", "create_reminder", "read_file", "search_files", "list_files", "take_snapshot", "get_spend", "get_weather_for_place"] {
             assert!(names.contains(&required), "missing tool {required} in {names:?}");
         }
         assert!(names.len() >= 15);
@@ -774,6 +825,7 @@ mod tests {
             wol_targets: vec![],
             local_offset_minutes: 330,
             inbox_dir: Some(dir.to_string_lossy().to_string()),
+            home_coords: None,
             chat_history: Arc::new(Mutex::new(HashMap::new())),
         };
         let state: SharedAgentState = Arc::new(Mutex::new(HashMap::new()));

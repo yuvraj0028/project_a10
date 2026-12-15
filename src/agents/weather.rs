@@ -62,6 +62,114 @@ pub fn parse_air_quality(v: &serde_json::Value) -> (Option<f64>, Option<f64>) {
     )
 }
 
+pub fn url_encode_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Parse Open-Meteo geocoding response -> (lat, lon, "Name, Country").
+pub fn parse_geocoding(v: &serde_json::Value) -> Option<(f64, f64, String)> {
+    let first = v.get("results")?.as_array()?.first()?;
+    let lat = first.get("latitude")?.as_f64()?;
+    let lon = first.get("longitude")?.as_f64()?;
+    let name = first.get("name").and_then(|n| n.as_str()).unwrap_or("Unknown");
+    let country = first.get("country").and_then(|c| c.as_str()).unwrap_or("");
+    let admin = first.get("admin1").and_then(|a| a.as_str()).unwrap_or("");
+    let label = if !country.is_empty() && country != name {
+        format!("{name}, {country}")
+    } else if !admin.is_empty() {
+        format!("{name}, {admin}")
+    } else {
+        name.to_string()
+    };
+    Some((lat, lon, label))
+}
+
+/// One-line human summary of a weather report for a place label.
+pub fn format_report_summary(label: &str, r: &WeatherReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = r.temperature_c {
+        let desc = r.weather_code.map(weather_code_desc).unwrap_or("mixed");
+        parts.push(format!("{t:.0}°C {desc}"));
+    }
+    if let (Some(hi), Some(lo)) = (r.temp_max_c, r.temp_min_c) {
+        parts.push(format!("hi {hi:.0}° · low {lo:.0}°"));
+    }
+    if let Some(rain) = r.rain_prob_max_percent {
+        parts.push(format!("rain {rain:.0}%"));
+    }
+    if let Some(aqi) = r.aqi_us {
+        parts.push(format!("AQI {aqi:.0}"));
+    }
+    if let Some(pm) = r.pm25 {
+        parts.push(format!("PM2.5 {pm:.0} µg/m³"));
+    }
+    if parts.is_empty() {
+        format!("{label}: no data")
+    } else {
+        format!("{label}: {}", parts.join(" · "))
+    }
+}
+
+/// Fetch forecast + air quality for coordinates (shared by the worker
+/// and the chatbot's on-demand weather tools).
+pub async fn fetch_weather_for_coords(
+    http: &reqwest::Client,
+    lat: f64,
+    lon: f64,
+) -> Result<WeatherReport> {
+    let forecast_url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto"
+    );
+    let resp = http.get(&forecast_url).send().await.context("weather fetch failed")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("weather api status={}", resp.status());
+    }
+    let value: serde_json::Value = resp.json().await.context("weather json invalid")?;
+    let mut report = parse_forecast(&value);
+
+    let air_url = format!(
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat}&longitude={lon}&current=pm2_5,us_aqi,european_aqi"
+    );
+    if let Ok(resp) = http.get(&air_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                let (aqi, pm) = parse_air_quality(&v);
+                report.aqi_us = aqi;
+                report.pm25 = pm;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Geocode a place name ("Delhi, India") and fetch its live weather.
+/// Returns (display label, report).
+pub async fn fetch_weather_for_place(
+    http: &reqwest::Client,
+    place: &str,
+) -> Result<(String, WeatherReport)> {
+    let url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
+        url_encode_component(place.trim())
+    );
+    let resp = http.get(&url).send().await.context("geocoding fetch failed")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("geocoding api status={}", resp.status());
+    }
+    let value: serde_json::Value = resp.json().await.context("geocoding json invalid")?;
+    let (lat, lon, label) = parse_geocoding(&value)
+        .with_context(|| format!("place not found: {place}"))?;
+    let report = fetch_weather_for_coords(http, lat, lon).await?;
+    Ok((label, report))
+}
+
 pub struct WeatherAgent {
     pub enabled: bool,
     pub interval_seconds: u64,
@@ -94,28 +202,7 @@ impl Worker for WeatherAgent {
             tracing::debug!("weather: no home coordinates (set HOME_LATITUDE/HOME_LONGITUDE)");
             return Ok(vec![]);
         };
-        let forecast_url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto"
-        );
-        let resp = ctx.http.get(&forecast_url).send().await.context("weather fetch failed")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("weather api status={}", resp.status());
-        }
-        let value: serde_json::Value = resp.json().await.context("weather json invalid")?;
-        let mut report = parse_forecast(&value);
-
-        let air_url = format!(
-            "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat}&longitude={lon}&current=pm2_5,us_aqi,european_aqi"
-        );
-        if let Ok(resp) = ctx.http.get(&air_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    let (aqi, pm) = parse_air_quality(&v);
-                    report.aqi_us = aqi;
-                    report.pm25 = pm;
-                }
-            }
-        }
+        let report = fetch_weather_for_coords(&ctx.http, lat, lon).await?;
         if let Ok(json) = serde_json::to_string(&report) {
             let _ = repositories::set_worker_state(&ctx.db, "weather", "snapshot", &json).await;
         }
@@ -162,6 +249,34 @@ impl Worker for WeatherAgent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_geocoding_and_formats_summary() {
+        let v = json!({"results": [{"latitude": 28.6139, "longitude": 77.209, "name": "Delhi", "country": "India"}]});
+        let (lat, lon, label) = parse_geocoding(&v).unwrap();
+        assert!((lat - 28.6139).abs() < 0.001);
+        assert_eq!(label, "Delhi, India");
+        assert!(parse_geocoding(&json!({"results": []})).is_none());
+        assert!(parse_geocoding(&json!({})).is_none());
+        assert_eq!(url_encode_component("Delhi, India"), "Delhi%2C%20India");
+        assert_eq!(url_encode_component("New-Delhi_1"), "New-Delhi_1");
+
+        let report = WeatherReport {
+            temperature_c: Some(31.4),
+            weather_code: Some(61),
+            temp_max_c: Some(34.0),
+            temp_min_c: Some(27.0),
+            rain_prob_max_percent: Some(80.0),
+            aqi_us: Some(172.0),
+            pm25: Some(88.5),
+        };
+        let s = format_report_summary("Delhi, India", &report);
+        assert!(s.starts_with("Delhi, India: 31°C rain"), "got {s}");
+        assert!(s.contains("hi 34° · low 27°"));
+        assert!(s.contains("rain 80%"));
+        assert!(s.contains("AQI 172"));
+        assert_eq!(format_report_summary("Nowhere", &WeatherReport::default()), "Nowhere: no data");
+    }
 
     #[test]
     fn parses_forecast_and_air() {

@@ -61,6 +61,7 @@ pub struct CommandCtx {
     pub wol_targets: Vec<String>,
     pub local_offset_minutes: i32,
     pub inbox_dir: Option<String>,
+    pub home_coords: Option<(f64, f64)>,
     pub chat_history: Arc<Mutex<HashMap<i64, Vec<crate::ai::provider::ChatMessage>>>>,
 }
 
@@ -376,6 +377,7 @@ impl Engine {
                 wol_targets: self.config.wol_targets.clone(),
                 local_offset_minutes: self.config.local_utc_offset_minutes,
                 inbox_dir: self.config.inbox_dir.clone(),
+                home_coords: self.config.home_coords(),
                 chat_history: Arc::new(Mutex::new(HashMap::new())),
             };
 
@@ -522,7 +524,13 @@ async fn run_telegram_command_loop(
     node_name: String,
     cmd_ctx: CommandCtx,
 ) {
-    let mut offset: Option<i64> = None;
+    // Resume from the persisted offset so a restart doesn't redeliver the
+    // last batch of updates (duplicate replies).
+    let mut offset: Option<i64> = repositories::get_worker_state(&db, "telegram", "offset")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok());
     loop {
         if *shutdown.borrow() {
             break;
@@ -604,6 +612,9 @@ async fn run_telegram_command_loop(
                     tracing::error!(error = %e, chat_id = chat_id, "failed to send telegram command reply");
                 }
             }
+        }
+        if let Some(o) = offset {
+            let _ = repositories::set_worker_state(&db, "telegram", "offset", &o.to_string()).await;
         }
     }
     tracing::info!("telegram command loop stopped");
@@ -763,7 +774,7 @@ Then list any tasks/action items, each on its own line starting with '- '. Reply
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             return format!(
-                "📸 Vision analysis failed: {e}\n\nHint: set GROQ_VISION_MODEL to a vision-capable Groq model (e.g. meta-llama/llama-4-scout-17b-16e-instruct)."
+                "📸 Vision analysis failed: {e}\n\nHint: the default vision model may not be available on this Groq key — set GROQ_VISION_MODEL to a vision-capable model (e.g. meta-llama/llama-4-scout-17b-16e-instruct)."
             )
         }
         Err(_) => return "📸 Vision analysis timed out.".into(),
