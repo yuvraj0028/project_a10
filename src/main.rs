@@ -1,6 +1,7 @@
 mod agents;
 mod ai;
 mod config;
+mod dashboard;
 mod device;
 mod engine;
 mod events;

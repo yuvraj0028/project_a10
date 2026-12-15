@@ -400,6 +400,7 @@ pub async fn prune_old_data(pool: &DbPool, retention_days: u64) -> Result<PruneS
 // SMS money ledger, inbox seen-files, reporting queries.
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Reminder {
     pub id: i64,
@@ -634,6 +635,7 @@ pub async fn insert_sensor_sample(pool: &DbPool, kind: &str, value: Option<f64>,
     Ok(())
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SensorStats {
     pub kind: String,
@@ -740,6 +742,7 @@ pub async fn recurring_merchants(pool: &DbPool, days: i64, limit: i64) -> Result
         .collect())
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct StoredTransaction {
     pub amount: f64,

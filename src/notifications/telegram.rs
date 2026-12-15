@@ -26,6 +26,7 @@ pub struct TgUpdate {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct TgMessage {
     pub chat: TgChat,
     pub from: Option<TgUser>,
@@ -48,6 +49,7 @@ pub struct TgUser {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct TgVoice {
     pub file_id: String,
     pub duration: Option<i64>,
@@ -55,6 +57,7 @@ pub struct TgVoice {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct TgPhotoSize {
     pub file_id: String,
     pub width: Option<i64>,
@@ -63,6 +66,7 @@ pub struct TgPhotoSize {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct TgDocument {
     pub file_id: String,
     pub file_name: Option<String>,

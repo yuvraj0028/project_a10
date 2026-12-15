@@ -11,6 +11,30 @@ pub struct RssAgent {
     pub interval_seconds: u64,
     pub feeds: Vec<String>,
     pub max_items_per_feed: usize,
+    pub keywords: Vec<String>,
+    pub exclude_keywords: Vec<String>,
+}
+
+/// Include/exclude keyword gate over title+description (case-insensitive).
+/// Empty include list accepts everything not excluded. This is what makes
+/// preset feeds (arXiv/HN/Reddit) usable without drowning in noise.
+pub fn rss_matches(title: &str, description: &str, include: &[String], exclude: &[String]) -> bool {
+    let haystack = format!("{title} {description}").to_lowercase();
+    for ex in exclude {
+        let ex = ex.trim().to_lowercase();
+        if !ex.is_empty() && haystack.contains(&ex) {
+            return false;
+        }
+    }
+    if include.is_empty() {
+        return true;
+    }
+    include
+        .iter()
+        .any(|k| {
+            let k = k.trim().to_lowercase();
+            !k.is_empty() && haystack.contains(&k)
+        })
 }
 
 #[async_trait]
@@ -121,6 +145,9 @@ impl RssAgent {
                 .unwrap_or_default();
 
             let description = truncate_chars(&strip_html(&raw_desc), 600);
+            if !rss_matches(&title, &description, &self.keywords, &self.exclude_keywords) {
+                continue;
+            }
             let item_id = if !entry.id.trim().is_empty() {
                 entry.id.trim().to_string()
             } else if let Some(l) = &link {
@@ -300,5 +327,15 @@ mod tests {
         assert_eq!(feed.entries[0].title.as_ref().unwrap().content, "First Post");
         assert_eq!(priority_for("Security Alert"), Priority::Medium);
         assert_eq!(priority_for("First Post"), Priority::Low);
+    }
+
+    #[test]
+    fn keyword_gate() {
+        let inc = vec!["rust".to_string()];
+        let exc = vec!["sponsored".to_string()];
+        assert!(rss_matches("Rust news", "d", &inc, &exc));
+        assert!(!rss_matches("Go news", "d", &inc, &exc));
+        assert!(!rss_matches("Rust sponsored post", "d", &inc, &exc));
+        assert!(rss_matches("Anything", "d", &[], &[]));
     }
 }

@@ -180,11 +180,32 @@ pub async fn process_event(pool: &DbPool, event: Event, ai: &SharedAiBudget) -> 
         "event stored"
     );
 
+    // Feedback learning: muted events are stored for the record but never
+    // notified (and never spend AI); pinned events are boosted + AI-forced.
+    let (muted, pinned) = repositories::feedback_match(pool, &event.source, &event.title, &event.description)
+        .await
+        .unwrap_or((false, false));
+    if muted {
+        tracing::info!(id = event_id, source = %event.source, title = %event.title, "event muted by feedback rule; stored without notification");
+        let _ = repositories::mark_event_processed(pool, event_id).await;
+        return Ok(());
+    }
+
     let mut final_description = event.description.clone();
     let mut final_priority = event.priority.clone();
+    if pinned && matches!(final_priority, Priority::Low | Priority::Medium) {
+        final_priority = Priority::High;
+        let _ = repositories::update_event_enrichment(
+            pool,
+            event_id,
+            &final_description,
+            final_priority.as_str(),
+        )
+        .await;
+    }
 
     if let Some(budget) = ai {
-        if needs_ai(&event, true) && ai_budget_allows(pool, budget, event_id).await {
+        if (pinned || needs_ai(&event, true)) && ai_budget_allows(pool, budget, event_id).await {
             let input = build_ai_input(&event);
             match budget.provider.analyze_detailed(&input).await {
                 Ok(result) => {

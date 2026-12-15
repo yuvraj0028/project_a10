@@ -300,7 +300,8 @@ impl Config {
 
             enable_noise: parse("ENABLE_NOISE_DIARY", false)?,
             interval_noise_seconds: parse("INTERVAL_NOISE_SECONDS", 3600)?,
-            noise_threshold_db: opt_f64("NOISE_THRESHOLD_DB").unwrap_or(75.0),
+            // dBFS (negative): ffmpeg mean_volume / RMS levels are <= 0.
+            noise_threshold_db: opt_f64("NOISE_THRESHOLD_DB").unwrap_or(-18.0),
 
             enable_dashboard: parse("ENABLE_DASHBOARD", false)?,
             dashboard_addr: get("DASHBOARD_ADDR", "127.0.0.1:8080"),

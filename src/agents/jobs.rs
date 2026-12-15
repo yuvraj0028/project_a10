@@ -15,6 +15,46 @@ pub struct JobFilter {
     pub keywords: Vec<String>,
     pub exclude_keywords: Vec<String>,
     pub locations: Vec<String>,
+    /// Skills profile for 0-100 match scoring (falls back to keywords).
+    pub skills: Vec<String>,
+    /// Minimum score to notify (0 = any keyword match passes).
+    pub min_score: u8,
+}
+
+/// Score a posting 0-100 against a skills profile (title >> tags >> body).
+/// Returns (score, matched skills).
+pub fn score_job(job: &ParsedJob, skills: &[String]) -> (u8, Vec<String>) {
+    let title_l = job.title.to_lowercase();
+    let desc_l = truncate_chars(&strip_html(&job.description), 1200).to_lowercase();
+    let mut score: i32 = 0;
+    let mut matched: Vec<String> = Vec::new();
+    for skill in skills {
+        let s = skill.trim().to_lowercase();
+        if s.is_empty() {
+            continue;
+        }
+        let mut hit = false;
+        if title_l.contains(&s) {
+            score += 25;
+            hit = true;
+        }
+        if job.tags.iter().any(|t| t.to_lowercase().contains(&s)) {
+            score += 15;
+            hit = true;
+        }
+        if desc_l.contains(&s) {
+            score += 5;
+            hit = true;
+        }
+        if hit {
+            matched.push(skill.trim().to_string());
+        }
+    }
+    let loc = job.location.to_lowercase();
+    if loc.contains("remote") || loc.contains("worldwide") {
+        score += 5;
+    }
+    (score.clamp(0, 100) as u8, matched)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,7 +238,16 @@ pub fn job_to_event(job: &ParsedJob, filter: &JobFilter) -> Option<Event> {
         }
     }
 
-    let priority = if title_match || matched >= 2 {
+    // Match scoring against the skills profile (config JOB_SKILLS, else keywords).
+    let skills = if filter.skills.is_empty() { &filter.keywords } else { &filter.skills };
+    let (score, matched_skills) = score_job(job, skills);
+    if filter.min_score > 0 && score < filter.min_score {
+        return None;
+    }
+
+    let priority = if score >= 85 {
+        Priority::High
+    } else if title_match || matched >= 2 || score >= 40 {
         Priority::Medium
     } else {
         Priority::Low
@@ -216,6 +265,10 @@ pub fn job_to_event(job: &ParsedJob, filter: &JobFilter) -> Option<Event> {
     }
     if !job.description.is_empty() {
         description.push_str(&format!("\n\n{}", truncate_chars(&strip_html(&job.description), 500)));
+    }
+    description.push_str(&format!("\nMatch: {score}/100"));
+    if !matched_skills.is_empty() {
+        description.push_str(&format!(" · skills: {}", matched_skills.join(", ")));
     }
 
     Some(Event::with_url(
@@ -389,6 +442,8 @@ mod tests {
             keywords: vec!["backend".into(), "rust".into(), "distributed".into()],
             exclude_keywords: vec![],
             locations: vec![],
+            skills: vec![],
+            min_score: 0,
         }
     }
 
@@ -397,9 +452,23 @@ mod tests {
         let ev = job_to_event(&sample_job(), &filter()).expect("should match");
         assert_eq!(ev.source, "jobs");
         assert_eq!(ev.event_type, "new_job");
-        assert_eq!(ev.priority, Priority::Medium); // title match
+        // backend+rust in title (50) + tags (30) + distributed in body (5)
+        // + remote/worldwide location (5) = 90 -> High.
+        assert_eq!(ev.priority, Priority::High);
         assert_eq!(ev.url.as_deref(), Some("https://example.com/job"));
         assert!(ev.description.contains("distributed platform"));
+        assert!(ev.description.contains("Match: 90/100"), "got {}", ev.description);
+
+        let (score, matched) = score_job(&sample_job(), &filter().keywords);
+        assert_eq!(score, 90);
+        assert_eq!(matched.len(), 3);
+
+        // Minimum-score gate: a high bar filters the same job out.
+        let mut strict = filter();
+        strict.min_score = 95;
+        assert!(job_to_event(&sample_job(), &strict).is_none());
+        strict.min_score = 80;
+        assert!(job_to_event(&sample_job(), &strict).is_some());
     }
 
     #[test]

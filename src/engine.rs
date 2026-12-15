@@ -1,17 +1,22 @@
+use crate::agents::digest::{DigestAgent, WeeklyAgent};
 use crate::agents::github::GitHubAgent;
 use crate::agents::health::HealthAgent;
 use crate::agents::jobs::JobsAgent;
+use crate::agents::reminders::{parse_remind_args, ReminderWorker};
 use crate::agents::rss::RssAgent;
+use crate::agents::sentinel::SentinelAgent;
 use crate::agents::{AgentContext, Worker};
 use crate::ai::groq::GroqProvider;
 use crate::ai::provider::AIProvider;
 use crate::config::Config;
 use crate::models::agent::AgentInfo;
-use crate::notifications::telegram::TelegramNotifier;
+use crate::notifications::telegram::{largest_photo, TelegramNotifier};
 use crate::scheduler::{self, SharedAgentState};
 use crate::storage::repositories;
 use crate::storage::sqlite::DbPool;
+use crate::timeutil;
 use anyhow::Result;
+use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
@@ -23,6 +28,25 @@ pub struct Engine {
     state: SharedAgentState,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+/// An in-progress microphone recording (/record start .. stop).
+pub struct ActiveRecording {
+    path: std::path::PathBuf,
+    child: tokio::process::Child,
+    started: std::time::Instant,
+}
+
+pub type SharedRecording = Arc<Mutex<Option<ActiveRecording>>>;
+
+#[derive(Clone)]
+pub struct CommandCtx {
+    pub ai: Option<Arc<dyn AIProvider>>,
+    pub recorder: SharedRecording,
+    pub record_dir: String,
+    pub plant_dir: String,
+    pub wol_targets: Vec<String>,
+    pub local_offset_minutes: i32,
 }
 
 impl Engine {
@@ -48,6 +72,8 @@ impl Engine {
                 interval_seconds: self.config.interval_rss_seconds,
                 feeds: self.config.rss_feeds.clone(),
                 max_items_per_feed: self.config.rss_max_items_per_feed,
+                keywords: self.config.rss_keywords.clone(),
+                exclude_keywords: self.config.rss_exclude_keywords.clone(),
             }),
             Arc::new(GitHubAgent {
                 enabled: self.config.enable_github,
@@ -55,6 +81,9 @@ impl Engine {
                 repos: self.config.github_repos.clone(),
                 token: self.config.github_token.clone(),
                 max_releases_per_poll: self.config.github_max_releases_per_poll,
+                watch_issues: self.config.github_watch_issues,
+                watch_prs: self.config.github_watch_prs,
+                watch_ci: self.config.github_watch_ci,
             }),
             Arc::new(JobsAgent {
                 enabled: self.config.enable_jobs,
@@ -64,8 +93,103 @@ impl Engine {
                     keywords: self.config.job_keywords.clone(),
                     exclude_keywords: self.config.job_exclude_keywords.clone(),
                     locations: self.config.job_locations.clone(),
+                    skills: self.config.job_skills.clone(),
+                    min_score: self.config.job_min_score,
                 },
                 max_per_poll: self.config.job_max_per_poll,
+            }),
+            Arc::new(SentinelAgent {
+                enabled: self.config.enable_sentinel,
+                interval_seconds: self.config.interval_sentinel_seconds,
+                router_ip: self.config.router_ip.clone(),
+                smoke_enabled: self.config.enable_smoke_listener,
+            }),
+            Arc::new(ReminderWorker {
+                enabled: self.config.enable_reminders,
+                interval_seconds: self.config.interval_reminders_seconds,
+            }),
+            Arc::new(DigestAgent {
+                enabled: self.config.enable_digest,
+                interval_seconds: self.config.interval_digest_seconds,
+                hour_local: self.config.digest_hour_local,
+                offset_minutes: self.config.local_utc_offset_minutes,
+                tts_enabled: self.config.enable_tts_briefing,
+                home_wifi_ssid: self.config.home_wifi_ssid.clone(),
+            }),
+            Arc::new(WeeklyAgent {
+                enabled: self.config.enable_weekly,
+                interval_seconds: self.config.interval_weekly_seconds,
+                weekday_local: self.config.weekly_weekday_local,
+                offset_minutes: self.config.local_utc_offset_minutes,
+            }),
+            Arc::new(crate::agents::weather::WeatherAgent {
+                enabled: self.config.enable_weather,
+                interval_seconds: self.config.interval_weather_seconds,
+                rain_threshold: self.config.weather_rain_prob_threshold,
+                aqi_threshold: self.config.weather_aqi_threshold,
+            }),
+            Arc::new(crate::agents::registries::RegistriesAgent {
+                enabled: self.config.enable_registries,
+                interval_seconds: self.config.interval_registries_seconds,
+                crates: self.config.crates_packages.clone(),
+                npm: self.config.npm_packages.clone(),
+            }),
+            Arc::new(crate::agents::calendar::CalendarAgent {
+                enabled: self.config.enable_calendar,
+                interval_seconds: self.config.interval_calendar_seconds,
+                ics_url: self.config.calendar_ics_url.clone(),
+            }),
+            Arc::new(crate::agents::uptime::UptimeAgent {
+                enabled: self.config.enable_uptime,
+                interval_seconds: self.config.interval_uptime_seconds,
+                targets: self.config.uptime_targets.clone(),
+            }),
+            Arc::new(crate::agents::certs::CertAgent {
+                enabled: self.config.enable_certs,
+                interval_seconds: self.config.interval_certs_seconds,
+                domains: self.config.cert_domains.clone(),
+            }),
+            Arc::new(crate::agents::webwatch::WebWatchAgent {
+                enabled: self.config.enable_webwatch,
+                interval_seconds: self.config.interval_webwatch_seconds,
+                urls: self.config.webwatch_urls.clone(),
+            }),
+            Arc::new(crate::agents::inbox::InboxAgent {
+                enabled: self.config.enable_inbox,
+                interval_seconds: self.config.interval_inbox_seconds,
+                dir: self.config.inbox_dir.clone(),
+                seed_baseline: self.config.inbox_seed_baseline,
+            }),
+            Arc::new(crate::agents::sms::SmsAgent {
+                enabled: self.config.enable_sms,
+                interval_seconds: self.config.interval_sms_seconds,
+                limit: self.config.sms_limit,
+                redact_otp: self.config.sms_redact_otp,
+                money_enabled: self.config.enable_money_tracker,
+            }),
+            Arc::new(crate::agents::location::LocationAgent {
+                enabled: self.config.enable_location,
+                interval_seconds: self.config.interval_location_seconds,
+                home_radius_meters: self.config.home_radius_meters,
+            }),
+            Arc::new(crate::agents::sky::SkyAgent {
+                enabled: self.config.enable_sky,
+                interval_seconds: self.config.interval_sky_seconds,
+                iss_radius_km: self.config.iss_radius_km,
+                quake_radius_km: self.config.quake_radius_km,
+                quake_min_magnitude: self.config.quake_min_magnitude,
+            }),
+            Arc::new(crate::agents::plant::PlantAgent {
+                enabled: self.config.enable_plant,
+                interval_seconds: self.config.interval_plant_seconds,
+                photo_hour_local: self.config.plant_photo_hour_local,
+                offset_minutes: self.config.local_utc_offset_minutes,
+                dir: self.config.plant_dir.clone(),
+            }),
+            Arc::new(crate::agents::noise::NoiseAgent {
+                enabled: self.config.enable_noise,
+                interval_seconds: self.config.interval_noise_seconds,
+                threshold_db: self.config.noise_threshold_db,
             }),
         ]
     }
@@ -78,6 +202,7 @@ impl Engine {
             .unwrap_or_else(|_| reqwest::Client::new());
 
         // Optional AI provider (rule-gated + budget-limited in the event processor).
+        let mut ai_provider_shared: Option<Arc<dyn AIProvider>> = None;
         let ai: Option<Arc<crate::events::processor::AiBudget>> =
             match (&self.config.groq_api_key, self.config.enable_ai) {
                 (Some(key), true) => match GroqProvider::new(
@@ -94,7 +219,11 @@ impl Engine {
                             max_calls_per_day = self.config.groq_max_calls_per_day,
                             "groq ai provider enabled"
                         );
-                        let provider: Arc<dyn AIProvider> = Arc::new(p);
+                        let provider: Arc<dyn AIProvider> = Arc::new(
+                            p.with_whisper_model(self.config.groq_whisper_model.clone())
+                                .with_vision_model(self.config.groq_vision_model.clone()),
+                        );
+                        ai_provider_shared = Some(provider.clone());
                         Some(Arc::new(crate::events::processor::AiBudget::new(
                             provider,
                             self.config.groq_max_calls_per_tick,
@@ -120,6 +249,8 @@ impl Engine {
             node_name: self.config.node_name.clone(),
             db: self.db.clone(),
             http,
+            local_utc_offset_minutes: self.config.local_utc_offset_minutes,
+            home_coords: self.config.home_coords(),
         };
 
         // Recovery: clear stale "running" flags left by abrupt kills.
@@ -184,6 +315,18 @@ impl Engine {
             ));
         }
 
+        // Ambient dashboard (optional, localhost by default).
+        if self.config.enable_dashboard {
+            match crate::dashboard::spawn_dashboard(
+                self.config.dashboard_addr.clone(),
+                self.db.clone(),
+                self.shutdown_rx.clone(),
+            ) {
+                Ok(_) => tracing::info!(addr = %self.config.dashboard_addr, "dashboard started"),
+                Err(e) => tracing::warn!(error = %e, "dashboard failed to start"),
+            }
+        }
+
         // Telegram services (optional): command polling + notification dispatcher.
         let telegram = match &self.config.telegram_bot_token {
             Some(token) if !self.config.telegram_auth.is_empty() => {
@@ -202,12 +345,19 @@ impl Engine {
         };
 
         if let Some(tg) = telegram.clone() {
-            // Delivery targets: start with configured numeric IDs. Username-authorized users
-            // are added at runtime when they message the bot (so push works after /start).
             let targets: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(self.config.telegram_auth.user_ids.clone()));
             if targets.lock().await.is_empty() && !self.config.telegram_auth.usernames.is_empty() {
                 tracing::info!("telegram authorized by username only; send /start to the bot to enable push notifications this session");
             }
+
+            let cmd_ctx = CommandCtx {
+                ai: ai_provider_shared.clone(),
+                recorder: Arc::new(Mutex::new(None)),
+                record_dir: self.config.record_dir.clone(),
+                plant_dir: self.config.plant_dir.clone(),
+                wol_targets: self.config.wol_targets.clone(),
+                local_offset_minutes: self.config.local_utc_offset_minutes,
+            };
 
             handles.push(tokio::spawn(run_telegram_command_loop(
                 tg.clone(),
@@ -216,12 +366,15 @@ impl Engine {
                 targets.clone(),
                 self.shutdown_rx.clone(),
                 self.config.node_name.clone(),
+                cmd_ctx,
             )));
             handles.push(tokio::spawn(run_notification_dispatcher(
                 tg,
                 self.db.clone(),
                 targets,
                 self.shutdown_rx.clone(),
+                self.config.enable_torch_alerts,
+                self.config.enable_vibrate_alerts,
             )));
         }
 
@@ -243,6 +396,8 @@ async fn run_notification_dispatcher(
     db: DbPool,
     targets: Arc<Mutex<Vec<i64>>>,
     mut shutdown: watch::Receiver<bool>,
+    torch_alerts: bool,
+    vibrate_alerts: bool,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(15));
     loop {
@@ -270,22 +425,61 @@ async fn run_notification_dispatcher(
 
         let chat_ids = targets.lock().await.clone();
         if chat_ids.is_empty() {
-            // No known delivery target yet (username-only config before first /start).
-            // Leave notifications pending for retry.
             tracing::debug!("pending notifications exist but no telegram delivery target is registered yet");
             continue;
         }
 
         for (notif_id, event) in pending {
-            let text = crate::notifications::format::format_event_notification(&event);
-
+            // Plant timelapse events carry a local file: path -> send as photo.
+            let plant_file = event
+                .url
+                .as_deref()
+                .and_then(|u| u.strip_prefix("file:"))
+                .map(|s| s.to_string());
             let mut ok = true;
             let mut last_err: Option<String> = None;
-            for chat_id in &chat_ids {
-                if let Err(e) = tg.send_message(*chat_id, &text).await {
+
+            if let Some(path) = &plant_file {
+                if let Ok(bytes) = tokio::fs::read(path).await {
+                    for chat_id in &chat_ids {
+                        if let Err(e) = tg.send_photo(*chat_id, &bytes, "timelapse.jpg", Some(&event.title)).await {
+                            ok = false;
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                } else {
                     ok = false;
-                    last_err = Some(e.to_string());
-                    tracing::error!(chat_id = *chat_id, notif_id = notif_id, error = %e, "telegram notification failed");
+                }
+            }
+            if !ok && plant_file.is_some() {
+                // Fall back to a text message so the alert is never lost.
+                ok = true;
+                last_err = None;
+                let text = crate::notifications::format::format_event_notification(&event);
+                for chat_id in &chat_ids {
+                    if let Err(e) = tg.send_message(*chat_id, &text).await {
+                        ok = false;
+                        last_err = Some(e.to_string());
+                    }
+                }
+            } else if plant_file.is_none() {
+                let text = crate::notifications::format::format_event_notification(&event);
+                for chat_id in &chat_ids {
+                    if let Err(e) = tg.send_message(*chat_id, &text).await {
+                        ok = false;
+                        last_err = Some(e.to_string());
+                        tracing::error!(chat_id = *chat_id, notif_id = notif_id, error = %e, "telegram notification failed");
+                    }
+                }
+                // Physical signals for urgent alerts (best-effort).
+                if event.priority == "critical" || event.priority == "high" {
+                    if torch_alerts && event.priority == "critical" {
+                        crate::device::torch_alert_pattern().await;
+                    }
+                    if vibrate_alerts {
+                        let ms = if event.priority == "critical" { 900 } else { 350 };
+                        tokio::spawn(crate::device::vibrate_ms(ms));
+                    }
                 }
             }
 
@@ -306,6 +500,7 @@ async fn run_telegram_command_loop(
     targets: Arc<Mutex<Vec<i64>>>,
     mut shutdown: watch::Receiver<bool>,
     node_name: String,
+    cmd_ctx: CommandCtx,
 ) {
     let mut offset: Option<i64> = None;
     loop {
@@ -333,7 +528,6 @@ async fn run_telegram_command_loop(
         for upd in updates {
             offset = Some(upd.update_id + 1);
             let Some(msg) = upd.message else { continue; };
-            let Some(text) = msg.text.clone() else { continue; };
             let from = msg.from.as_ref();
             let from_id = from.map(|u| u.id).unwrap_or(msg.chat.id);
             let from_username = from.and_then(|u| u.username.as_deref());
@@ -345,7 +539,6 @@ async fn run_telegram_command_loop(
                 continue;
             }
 
-            // Register authorized chat as a delivery target (enables push after /start for username-only config).
             {
                 let mut t = targets.lock().await;
                 if !t.contains(&chat_id) {
@@ -354,20 +547,247 @@ async fn run_telegram_command_loop(
                 }
             }
 
-            let reply = handle_command(&text, &node_name, &db, &state).await;
-            if let Err(e) = tg.send_message(chat_id, &reply).await {
-                tracing::error!(error = %e, chat_id = chat_id, "failed to send telegram command reply");
+            let reply: Option<String> = if let Some(text) = &msg.text {
+                Some(handle_command_ctx(text, &node_name, &db, &state, &cmd_ctx).await)
+            } else if let Some(voice) = &msg.voice {
+                Some(handle_voice(&tg, voice, &node_name, &db, &state, &cmd_ctx).await)
+            } else if let Some(photos) = &msg.photo {
+                if !photos.is_empty() {
+                    Some(handle_photo(&tg, photos, &node_name, &db, &cmd_ctx).await)
+                } else {
+                    None
+                }
+            } else if let Some(doc) = &msg.document {
+                Some(handle_document(&tg, doc, &db, &cmd_ctx).await)
+            } else {
+                None
+            };
+
+            if let Some(reply) = reply {
+                if let Err(e) = tg.send_message(chat_id, &reply).await {
+                    tracing::error!(error = %e, chat_id = chat_id, "failed to send telegram command reply");
+                }
             }
         }
     }
     tracing::info!("telegram command loop stopped");
 }
 
-async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &SharedAgentState) -> String {
+/// Map natural voice transcripts to command strings.
+pub fn voice_to_command(transcript: &str) -> String {
+    let lower = transcript.trim().to_lowercase();
+    let strip_word = |word: &str| -> Option<String> {
+        lower
+            .split_once(word)
+            .map(|(_, rest)| rest.trim().trim_start_matches(|c| c == ':' || c == ' ').trim().to_string())
+    };
+    // Order matters: more specific phrases first.
+    if lower.contains("reminders") && (lower.contains("list") || lower.contains("show") || lower.contains("upcoming")) {
+        return "/reminders".into();
+    }
+    if lower.contains("remind") {
+        return format!("/remind {transcript}");
+    }
+    for (word, cmd) in [
+        ("pause", "/pause"),
+        ("resume", "/resume"),
+        ("mute", "/mute"),
+        ("unmute", "/unmute"),
+        ("pin", "/pin"),
+        ("unpin", "/unpin"),
+        ("wake", "/wake"),
+    ] {
+        if let Some(rest) = strip_word(word) {
+            if !rest.is_empty() {
+                let arg = if cmd == "/pause" || cmd == "/resume" || cmd == "/wake" {
+                    rest.split_whitespace().next().unwrap_or("").to_string()
+                } else {
+                    rest
+                };
+                return format!("{cmd} {arg}");
+            }
+        }
+    }
+    if lower.contains("weekly") {
+        return "/weekly".into();
+    }
+    if lower.contains("status") {
+        return "/status".into();
+    }
+    if lower.contains("digest") {
+        return "/digest".into();
+    }
+    if lower.contains("cost") || lower.contains("usage") {
+        return "/cost".into();
+    }
+    if lower.contains("agent") {
+        return "/agents".into();
+    }
+    if lower.contains("spend") || lower.contains("money") {
+        return "/spend".into();
+    }
+    if lower.contains("help") {
+        return "/help".into();
+    }
+    transcript.trim().to_string()
+}
+
+async fn handle_voice(
+    tg: &TelegramNotifier,
+    voice: &crate::notifications::telegram::TgVoice,
+    node_name: &str,
+    db: &DbPool,
+    state: &SharedAgentState,
+    ctx: &CommandCtx,
+) -> String {
+    let Some(ai) = &ctx.ai else {
+        return "🎙️ Voice note received, but AI is not configured (set GROQ_API_KEY to enable transcription).".into();
+    };
+    let (bytes, path) = match tg.download_file(&voice.file_id).await {
+        Ok(v) => v,
+        Err(e) => return format!("🎙️ I couldn't download that voice note: {e}"),
+    };
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ogg".into());
+    let file_name = format!("voice.{ext}");
+    let transcript = match tokio::time::timeout(Duration::from_secs(90), ai.transcribe(&bytes, &file_name)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return format!("🎙️ Transcription failed: {e}"),
+        Err(_) => return "🎙️ Transcription timed out.".into(),
+    };
+    let cmd = voice_to_command(&transcript);
+    if cmd == transcript.trim() && !cmd.starts_with('/') {
+        return format!("🎙️ Heard: \"{transcript}\"\n\nI didn't recognize a command in that. Try: \"pause jobs\", \"remind me tomorrow 9am …\", \"status\", or send /help.");
+    }
+    let inner = handle_command_ctx(&cmd, node_name, db, state, ctx).await;
+    format!("🎙️ Heard: \"{transcript}\"\n\n{inner}")
+}
+
+async fn handle_photo(
+    tg: &TelegramNotifier,
+    photos: &[crate::notifications::telegram::TgPhotoSize],
+    _node_name: &str,
+    db: &DbPool,
+    ctx: &CommandCtx,
+) -> String {
+    let Some(ai) = &ctx.ai else {
+        return "📸 Photo received, but AI is not configured (set GROQ_API_KEY + GROQ_VISION_MODEL).".into();
+    };
+    let Some(photo) = largest_photo(photos) else {
+        return "📸 I couldn't read that photo.".into();
+    };
+    let (bytes, _path) = match tg.download_file(&photo.file_id).await {
+        Ok(v) => v,
+        Err(e) => return format!("📸 I couldn't download that photo: {e}"),
+    };
+    let prompt = "Extract all readable text from this image (whiteboard, notes, homework, error screenshot). \
+Then list any tasks/action items, each on its own line starting with '- '. Reply in plain text, no preamble.";
+    let result = match tokio::time::timeout(Duration::from_secs(90), ai.analyze_image(&bytes, "image/jpeg", prompt)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return format!(
+                "📸 Vision analysis failed: {e}\n\nHint: set GROQ_VISION_MODEL to a vision-capable Groq model (e.g. meta-llama/llama-4-scout-17b-16e-instruct)."
+            )
+        }
+        Err(_) => return "📸 Vision analysis timed out.".into(),
+    };
+    let _ = repositories::record_ai_usage(db, &result.provider, &result.model, result.input_tokens, result.output_tokens).await;
+    let extracted = result.text.trim().to_string();
+    // Turn "- task" lines into reminders due tomorrow 09:00 local.
+    let tomorrow = crate::timeutil::local_now(ctx.local_offset_minutes).date_naive() + chrono::Duration::days(1);
+    let due_local = tomorrow
+        .and_time(chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap())
+        .and_local_timezone(timeutil::local_offset(ctx.local_offset_minutes));
+    let mut created = 0usize;
+    if let chrono::LocalResult::Single(due_dt) = due_local {
+        let due_str = timeutil::fmt_utc_ts(&due_dt.with_timezone(&Utc));
+        for line in extracted.lines() {
+            let t = line.trim().trim_start_matches(['-', '*', '•']).trim().trim_start_matches("[ ]").trim();
+            if !t.is_empty() && t.len() < 200 && created < 20 && is_task_line(line) {
+                if repositories::create_reminder(db, t, &due_str).await.is_ok() {
+                    created += 1;
+                }
+            }
+        }
+    }
+    let capped: String = extracted.chars().take(2500).collect();
+    let mut out = format!("📸 Extracted text:\n\n{capped}");
+    if created > 0 {
+        out.push_str(&format!("\n\n📌 Created {created} reminder(s) for tomorrow 09:00. See /reminders."));
+    }
+    out
+}
+
+fn is_task_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("- ") || t.starts_with("* ") || t.starts_with('•') || t.starts_with("[ ]") || t.starts_with("- [ ]")
+}
+
+async fn handle_document(
+    tg: &TelegramNotifier,
+    doc: &crate::notifications::telegram::TgDocument,
+    db: &DbPool,
+    ctx: &CommandCtx,
+) -> String {
+    let name = doc.file_name.clone().unwrap_or_else(|| "document".into());
+    let (bytes, _path) = match tg.download_file(&doc.file_id).await {
+        Ok(v) => v,
+        Err(e) => return format!("📄 I couldn't download {name}: {e}"),
+    };
+    let is_text = doc
+        .mime_type
+        .as_deref()
+        .map(|m| m.starts_with("text/"))
+        .unwrap_or(false)
+        || ["txt", "md", "log", "csv", "json"]
+            .iter()
+            .any(|ext| name.to_lowercase().ends_with(&format!(".{ext}")));
+    if !is_text {
+        return format!(
+            "📄 Received {name} ({} KB). I can summarize text files (.txt/.md/.log) directly, and photos via vision — PDFs need pdftotext on the phone (pkg install poppler).",
+            bytes.len() / 1024
+        );
+    }
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let capped: String = text.chars().take(6000).collect();
+    if let Some(ai) = &ctx.ai {
+        match ai.analyze(&format!("Summarize this document in 3-5 sentences, plain text:\n{capped}")).await {
+            Ok(summary) => {
+                let _ = repositories::record_ai_usage(db, "groq", "unknown", None, None).await;
+                return format!("📄 {name} — summary:\n\n{}", summary.trim());
+            }
+            Err(e) => return format!("📄 {name} ({} KB) — AI summary failed ({e}). Preview:\n\n{}", bytes.len() / 1024, capped.chars().take(1200).collect::<String>()),
+        }
+    }
+    format!("📄 {name} ({} KB) — preview:\n\n{}", bytes.len() / 1024, capped.chars().take(2000).collect::<String>())
+}
+
+fn parse_rule_arg(rest: &str) -> Option<(String, String)> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(source) = rest.strip_prefix("source:") {
+        let s = source.trim().to_lowercase();
+        if s.is_empty() { None } else { Some(("source".into(), s)) }
+    } else {
+        Some(("keyword".into(), rest.to_lowercase()))
+    }
+}
+
+async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &SharedAgentState, ctx: &CommandCtx) -> String {
     let parts: Vec<&str> = text.trim().split_whitespace().collect();
     let raw_cmd = parts.first().copied().unwrap_or("").to_lowercase();
-    // Telegram may send /cmd@botname
     let cmd = raw_cmd.split('@').next().unwrap_or("").trim();
+    // Everything after the command token (for /remind, /mute, ...).
+    let rest = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim().to_string())
+        .unwrap_or_default();
+
     match cmd {
         "/start" | "/help" => crate::notifications::format::HELP_TEXT.to_string(),
         "/cost" => match repositories::ai_usage_stats(db).await {
@@ -378,6 +798,7 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
             Ok(events) => crate::notifications::format::format_digest(&events),
             Err(e) => format!("⚠️ Failed to read events: {e}"),
         },
+        "/weekly" => crate::agents::digest::build_weekly_report(db).await,
         "/status" => {
             let pending = repositories::count_pending_notifications(db).await.unwrap_or(-1);
             let health = match repositories::get_worker_state(db, "health", "snapshot").await {
@@ -397,6 +818,136 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
                 map.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
             crate::notifications::format::format_agents(&workers)
         }
+        "/remind" => {
+            match parse_remind_args(&rest, Utc::now(), ctx.local_offset_minutes) {
+                Ok((reminder_text, due)) => {
+                    match repositories::create_reminder(db, &reminder_text, &timeutil::fmt_utc_ts(&due)).await {
+                        Ok(id) => {
+                            let local_due = due.with_timezone(&timeutil::local_offset(ctx.local_offset_minutes));
+                            format!(
+                                "⏰ Reminder #{id} set: \"{reminder_text}\"\nDue {} ({})",
+                                local_due.format("%a %Y-%m-%d %H:%M"),
+                                due.format("%Y-%m-%d %H:%M UTC")
+                            )
+                        }
+                        Err(e) => format!("⚠️ Failed to save reminder: {e}"),
+                    }
+                }
+                Err(e) => format!("⚠️ {e}"),
+            }
+        }
+        "/reminders" => match repositories::list_reminders(db, "pending", 20).await {
+            Ok(list) => crate::notifications::format::format_reminders(&list),
+            Err(e) => format!("⚠️ Failed to read reminders: {e}"),
+        },
+        "/cancelreminder" => {
+            let Some(id_str) = parts.get(1) else {
+                return "⚠️ Usage: /cancelreminder <id> (see /reminders)".to_string();
+            };
+            match id_str.parse::<i64>() {
+                Ok(id) => match repositories::set_reminder_status(db, id, "cancelled").await {
+                    Ok(true) => format!("🗑️ Reminder #{id} cancelled."),
+                    Ok(false) => format!("❓ No reminder #{id} found."),
+                    Err(e) => format!("⚠️ Failed to cancel: {e}"),
+                },
+                Err(_) => "⚠️ Reminder id must be a number (see /reminders).".to_string(),
+            }
+        }
+        "/mute" | "/unmute" | "/pin" | "/unpin" => {
+            let kind = if cmd.contains("mute") { "mute" } else { "pin" };
+            let Some((match_type, pattern)) = parse_rule_arg(&rest) else {
+                return format!("⚠️ Usage: {cmd} <keyword> or {cmd} source:<name>\nExample: {cmd} crypto  ·  {cmd} source:rss");
+            };
+            if cmd.starts_with("/un") {
+                match repositories::remove_feedback_rule(db, kind, &match_type, &pattern).await {
+                    Ok(true) => format!("🔊 Removed {kind} rule: {match_type}:{pattern}"),
+                    Ok(false) => format!("ℹ️ No such {kind} rule: {match_type}:{pattern}"),
+                    Err(e) => format!("⚠️ Failed: {e}"),
+                }
+            } else {
+                match repositories::add_feedback_rule(db, kind, &match_type, &pattern).await {
+                    Ok(true) => {
+                        if kind == "mute" {
+                            format!("🔇 Muted {match_type}:{pattern} — matching alerts will be stored silently.")
+                        } else {
+                            format!("📌 Pinned {match_type}:{pattern} — matching alerts get High priority + AI.")
+                        }
+                    }
+                    Ok(false) => format!("ℹ️ That {kind} rule already exists: {match_type}:{pattern}"),
+                    Err(e) => format!("⚠️ Failed: {e}"),
+                }
+            }
+        }
+        "/mutes" => match repositories::list_feedback_rules(db, Some("mute")).await {
+            Ok(rules) => crate::notifications::format::format_rules(&rules, "mute"),
+            Err(e) => format!("⚠️ Failed: {e}"),
+        },
+        "/pins" => match repositories::list_feedback_rules(db, Some("pin")).await {
+            Ok(rules) => crate::notifications::format::format_rules(&rules, "pin"),
+            Err(e) => format!("⚠️ Failed: {e}"),
+        },
+        "/wake" => {
+            let targets = crate::device::parse_named_mac_targets(&ctx.wol_targets);
+            if targets.is_empty() {
+                return "⚠️ No Wake-on-LAN targets configured. Set WOL_TARGETS=name=AA:BB:CC:DD:EE:FF in .env".to_string();
+            }
+            let wanted = parts.get(1).map(|s| s.to_lowercase());
+            let chosen = targets
+                .iter()
+                .find(|(name, _)| wanted.as_deref() == Some(&name.to_lowercase()))
+                .or_else(|| if wanted.is_none() && targets.len() == 1 { targets.first() } else { None });
+            match chosen {
+                Some((name, mac)) => match crate::device::wake_on_lan(mac).await {
+                    Ok(()) => format!("🚀 Wake packet sent to {name} ({mac})."),
+                    Err(e) => format!("⚠️ Wake failed for {name}: {e}"),
+                },
+                None => {
+                    let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
+                    format!("⚠️ Usage: /wake <name>\nTargets: {}", names.join(", "))
+                }
+            }
+        }
+        "/lan" => match repositories::list_lan_devices(db, 30).await {
+            Ok(devices) => crate::notifications::format::format_lan(&devices),
+            Err(e) => format!("⚠️ Failed: {e}"),
+        },
+        "/power" => {
+            let stats = repositories::sensor_stats_since(db, 7).await.unwrap_or_default();
+            let new_lan = repositories::count_lan_devices_new_since(db, 7).await.unwrap_or(0);
+            crate::notifications::format::format_power(&stats, new_lan)
+        }
+        "/spend" => {
+            let t7 = repositories::transaction_totals_since(db, 7).await.unwrap_or((0.0, 0.0, 0));
+            let t30 = repositories::transaction_totals_since(db, 30).await.unwrap_or((0.0, 0.0, 0));
+            let recurring = repositories::recurring_merchants(db, 30, 8).await.unwrap_or_default();
+            let mut out = crate::notifications::format::format_spend(t7, t30, &recurring);
+            if let Ok(recent) = repositories::recent_transactions(db, 5).await {
+                if !recent.is_empty() {
+                    out.push_str("\n\nLatest:");
+                    for tx in &recent {
+                        let who = tx.merchant.clone().unwrap_or_else(|| tx.sender.clone().unwrap_or_default());
+                        out.push_str(&format!("\n• {} {} {}", if tx.direction == "debit" { "−" } else { "+" }, crate::agents::sms::format_amount(tx.amount), who));
+                    }
+                }
+            }
+            out
+        }
+        "/snapshot" => {
+            let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+            let path = std::path::PathBuf::from(&ctx.plant_dir).join(format!("snapshot-{ts}.jpg"));
+            match crate::device::capture_photo(&path).await {
+                Ok(()) => format!("📸 Snapshot saved: {}", path.display()),
+                Err(e) => format!("⚠️ Snapshot failed ({e}). Is Termux:API installed with camera permission?"),
+            }
+        }
+        "/record" => {
+            let action = parts.get(1).copied().unwrap_or("").to_lowercase();
+            match action.as_str() {
+                "start" => start_recording(ctx).await,
+                "stop" => stop_recording(ctx, db).await,
+                _ => "⚠️ Usage: /record start · /record stop".to_string(),
+            }
+        }
         "/pause" => {
             let Some(name) = parts.get(1) else {
                 return "⚠️ Usage: /pause <worker>\nExample: /pause github".to_string();
@@ -411,6 +962,84 @@ async fn handle_command(text: &str, node_name: &str, db: &DbPool, state: &Shared
         }
         _ => "❓ Unknown command. Send /help to see what's available.".to_string(),
     }
+}
+
+async fn start_recording(ctx: &CommandCtx) -> String {
+    {
+        let mut slot = ctx.recorder.lock().await;
+        if let Some(active) = slot.as_ref() {
+            let secs = active.started.elapsed().as_secs();
+            return format!("🎙️ Already recording ({secs}s). Send /record stop to finish.");
+        }
+        if !crate::device::command_exists("termux-microphone-record") {
+            return "⚠️ Microphone recording unavailable — install Termux:API (pkg install termux-api + the Termux:API app) and grant mic permission.".to_string();
+        }
+        let _ = tokio::fs::create_dir_all(&ctx.record_dir).await;
+        let ts = Utc::now().timestamp();
+        let path = std::path::PathBuf::from(&ctx.record_dir).join(format!("recording-{ts}.m4a"));
+        match tokio::process::Command::new("termux-microphone-record")
+            .arg("-f")
+            .arg(&path)
+            .spawn()
+        {
+            Ok(child) => {
+                *slot = Some(ActiveRecording {
+                    path,
+                    child,
+                    started: std::time::Instant::now(),
+                });
+            }
+            Err(e) => return format!("⚠️ Failed to start recording: {e}"),
+        }
+    }
+    "🎙️ Recording started. Send /record stop when done — I'll transcribe + summarize it.".to_string()
+}
+
+async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
+    let active = {
+        let mut slot = ctx.recorder.lock().await;
+        slot.take()
+    };
+    let Some(mut active) = active else {
+        return "ℹ️ Not recording. Send /record start first.".to_string();
+    };
+    let secs = active.started.elapsed().as_secs();
+    let _ = active.child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), active.child.wait()).await;
+    // Small grace period for the encoder to flush.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let bytes = match tokio::fs::read(&active.path).await {
+        Ok(b) if !b.is_empty() => b,
+        _ => return format!("⚠️ Recording file is empty/missing at {}. Did the mic permission get denied?", active.path.display()),
+    };
+    let Some(ai) = &ctx.ai else {
+        return format!(
+            "🎙️ Recording stopped ({secs}s) and saved to {} ({} KB). Configure GROQ_API_KEY to get automatic transcription.",
+            active.path.display(),
+            bytes.len() / 1024
+        );
+    };
+    let transcript = match tokio::time::timeout(Duration::from_secs(120), ai.transcribe(&bytes, "recording.m4a")).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            return format!("⚠️ Transcription failed: {e}\nAudio kept at {} ({} KB).", active.path.display(), bytes.len() / 1024);
+        }
+        Err(_) => return format!("⚠️ Transcription timed out. Audio kept at {}.", active.path.display()),
+    };
+    let _ = tokio::fs::remove_file(&active.path).await; // privacy: delete after transcription
+    let capped_transcript: String = transcript.chars().take(6000).collect();
+    let summary = match ai.analyze_detailed(&format!("Summarize these meeting/class notes. Give a 3-5 sentence summary, then 'Action items:' with one '- ...' line per item. Plain text:\n{capped_transcript}")).await {
+        Ok(r) => {
+            let _ = repositories::record_ai_usage(db, &r.provider, &r.model, r.input_tokens, r.output_tokens).await;
+            crate::events::processor::parse_ai_output(&r.text).summary
+        }
+        Err(e) => format!("(summary failed: {e})"),
+    };
+    let transcript_preview: String = transcript.chars().take(1800).collect();
+    format!(
+        "🎤 Recording stopped ({secs}s)\n\n🤖 Summary:\n{summary}\n\n📝 Transcript:\n{transcript_preview}\n\n🔒 Audio deleted after transcription."
+    )
 }
 
 async fn set_worker_enabled(state: &SharedAgentState, db: &DbPool, name: &str, enabled: bool) -> String {
@@ -455,5 +1084,32 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_mapping() {
+        assert_eq!(voice_to_command("pause jobs"), "/pause jobs");
+        assert_eq!(voice_to_command("Please resume RSS"), "/resume rss");
+        assert!(voice_to_command("remind me tomorrow 9am to submit the form").starts_with("/remind"));
+        assert_eq!(voice_to_command("what is the status"), "/status");
+        assert_eq!(voice_to_command("show me the weekly report"), "/weekly");
+        assert_eq!(voice_to_command("how much AI cost"), "/cost");
+        assert_eq!(voice_to_command("wake pc"), "/wake pc");
+        assert_eq!(voice_to_command("list my reminders"), "/reminders");
+        assert_eq!(voice_to_command("some random sentence"), "some random sentence");
+    }
+
+    #[test]
+    fn rule_arg_parsing() {
+        assert_eq!(parse_rule_arg("source:RSS"), Some(("source".into(), "rss".into())));
+        assert_eq!(parse_rule_arg("Crypto News"), Some(("keyword".into(), "crypto news".into())));
+        assert_eq!(parse_rule_arg("  "), None);
+        assert!(is_task_line("- submit form"));
+        assert!(!is_task_line("just a paragraph"));
     }
 }

@@ -229,32 +229,7 @@ pub fn parse_meminfo_used_percent(content: &str) -> Option<u64> {
     Some(((total - available) * 100) / total)
 }
 
-async fn read_battery_percent() -> Option<i64> {
-    // Preferred on Termux: Termux:API app provides termux-battery-status.
-    if let Ok(output) = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::process::Command::new("termux-battery-status")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
-        if let Ok(out) = output {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(p) = parse_battery_json(&text) {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    // Fallback: sysfs (may be permission-denied on some devices).
-    let raw = tokio::fs::read_to_string("/sys/class/power_supply/battery/capacity")
-        .await
-        .ok()?;
-    raw.trim().parse::<i64>().ok()
-}
-
+#[allow(dead_code)]
 pub fn parse_battery_json(text: &str) -> Option<i64> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     v.get("percentage")?.as_i64().or_else(|| v.get("percentage")?.as_f64().map(|f| f as i64))
