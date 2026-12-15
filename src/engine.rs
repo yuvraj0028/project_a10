@@ -1011,6 +1011,25 @@ async fn start_recording(ctx: &CommandCtx) -> String {
     "🎙️ Recording started. Send /record stop when done — I'll transcribe + summarize it.".to_string()
 }
 
+/// Returns (bytes, filename) ready for Whisper: WAV via ffmpeg when
+/// available (deleted right after reading into memory), otherwise the
+/// original bytes named .mp4 (what an .m4a container actually is).
+async fn prepare_transcription_bytes(path: &std::path::Path, original: &[u8]) -> (Vec<u8>, String) {
+    if crate::device::command_exists("ffmpeg") {
+        let wav_path = path.with_extension("wav");
+        if crate::device::convert_to_wav(path, &wav_path).await.is_ok() {
+            if let Ok(wav) = tokio::fs::read(&wav_path).await {
+                if !wav.is_empty() {
+                    let _ = tokio::fs::remove_file(&wav_path).await;
+                    return (wav, "recording.wav".to_string());
+                }
+            }
+            let _ = tokio::fs::remove_file(&wav_path).await;
+        }
+    }
+    (original.to_vec(), "recording.mp4".to_string())
+}
+
 async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     let active = {
         let mut slot = ctx.recorder.lock().await;
@@ -1036,10 +1055,13 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
             bytes.len() / 1024
         );
     };
-    let transcript = match tokio::time::timeout(Duration::from_secs(120), ai.transcribe(&bytes, "recording.m4a")).await {
+    // Whisper rejects raw .m4a uploads ("invalid file type"); transcode to
+    // WAV via ffmpeg when available, else upload as .mp4 (same container).
+    let (upload_bytes, upload_name) = prepare_transcription_bytes(&active.path, &bytes).await;
+    let transcript = match tokio::time::timeout(Duration::from_secs(120), ai.transcribe(&upload_bytes, &upload_name)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
-            return format!("⚠️ Transcription failed: {e}\nAudio kept at {} ({} KB).", active.path.display(), bytes.len() / 1024);
+            return format!("⚠️ Transcription failed: {e}\nAudio kept at {} ({} KB). If ffmpeg isn't installed, run: pkg install ffmpeg", active.path.display(), bytes.len() / 1024);
         }
         Err(_) => return format!("⚠️ Transcription timed out. Audio kept at {}.", active.path.display()),
     };

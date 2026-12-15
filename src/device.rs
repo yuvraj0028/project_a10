@@ -459,6 +459,43 @@ pub fn parse_volumedetect_db(stderr: &str) -> Option<f64> {
     None
 }
 
+/// ffmpeg args to transcode any audio file to 16 kHz mono WAV
+/// (the format Whisper endpoints accept most reliably; raw .m4a uploads
+/// get rejected with "invalid file type").
+pub fn wav_convert_args(input: &std::path::Path, output: &std::path::Path) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-i".into(),
+        input.to_string_lossy().to_string(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        "16000".into(),
+        output.to_string_lossy().to_string(),
+    ]
+}
+
+pub async fn convert_to_wav(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    if !command_exists("ffmpeg") {
+        anyhow::bail!("ffmpeg not installed");
+    }
+    let args = wav_convert_args(input, output);
+    let out = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new("ffmpeg")
+            .args(&args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("ffmpeg conversion timed out")??;
+    if !out.status.success() {
+        let snippet: String = String::from_utf8_lossy(&out.stderr).chars().take(300).collect();
+        anyhow::bail!("ffmpeg wav conversion failed: {snippet}");
+    }
+    Ok(())
+}
+
 pub async fn measure_noise_db(path: &std::path::Path) -> Option<f64> {
     if !command_exists("ffmpeg") {
         return None;
@@ -612,6 +649,15 @@ mod tests {
         assert!(is_home_wifi(Some("HomeNet"), Some("homenet")));
         assert!(!is_home_wifi(Some("Cafe"), Some("HomeNet")));
         assert!(!is_home_wifi(None, Some("HomeNet")));
+    }
+
+    #[test]
+    fn wav_convert_args_shape() {
+        let args = wav_convert_args(std::path::Path::new("rec.m4a"), std::path::Path::new("rec.wav"));
+        assert_eq!(args[0], "-y");
+        assert!(args.contains(&"16000".to_string()));
+        assert_eq!(args.last().unwrap(), "rec.wav");
+        assert!(args.iter().any(|a| a == "rec.m4a"));
     }
 
     #[test]
