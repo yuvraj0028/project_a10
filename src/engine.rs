@@ -968,7 +968,10 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
             let path = std::path::PathBuf::from(&ctx.plant_dir).join(format!("snapshot-{ts}.jpg"));
             match crate::device::capture_photo(&path).await {
                 Ok(()) => format!("📸 Snapshot saved: {}", path.display()),
-                Err(e) => format!("⚠️ Snapshot failed: {e}"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "snapshot capture failed");
+                    format!("⚠️ Snapshot failed: {e}")
+                }
             }
         }
         "/live" => {
@@ -997,6 +1000,7 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
                     let frame_path =
                         std::path::PathBuf::from(&ctx.record_dir).join("live-frame.jpg");
                     if let Err(e) = crate::device::capture_photo(&frame_path).await {
+                        tracing::warn!(error = %e, "live first-frame capture failed");
                         return format!("⚠️ Live start failed: {e}");
                     }
                     let bytes = match tokio::fs::read(&frame_path).await {

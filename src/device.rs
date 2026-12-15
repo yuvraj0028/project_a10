@@ -208,33 +208,68 @@ pub async fn torch_alert_pattern() {
 // Camera / microphone
 // ---------------------------------------------------------------------------
 
-pub const CAMERA_HINT: &str = "unlock the phone screen, keep Termux in the foreground, and grant Camera permission to the Termux:API app (Settings → Apps → Termux:API → Permissions → Camera)";
+pub const CAMERA_HINT: &str = "unlock the phone screen, keep Termux in the foreground, grant Camera permission to the Termux:API app (Settings → Apps → Termux:API → Permissions → Camera), and set its Battery to Unrestricted";
+
+/// Make a path absolute using the process cwd. The Termux:API app may
+/// resolve relative output paths against its own directory, so camera
+/// capture always receives an absolute `-o` path.
+pub fn absolute_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(path)
+    }
+}
 
 pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
     if !command_exists("termux-camera-photo") {
+        let path_env: String = std::env::var("PATH").unwrap_or_default().chars().take(200).collect();
         anyhow::bail!(
-            "termux-camera-photo not found — install it with: pkg install termux-api (plus the Termux:API app)"
+            "termux-camera-photo not found in PATH ({path_env}) — install it with: pkg install termux-api (plus the Termux:API app)"
         );
     }
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.ok();
     }
-    let _ = tokio::fs::remove_file(path).await;
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio::process::Command::new("termux-camera-photo")
-            .arg("-o")
-            .arg(path)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("termux-camera-photo timed out")??;
-    if !out.status.success() {
-        let snippet: String = String::from_utf8_lossy(&out.stderr).chars().take(300).collect();
-        anyhow::bail!("termux-camera-photo failed ({snippet}) — {CAMERA_HINT}");
+    let abs = absolute_path(path);
+    let mut last_err = String::from("unknown error");
+    // Two attempts: the camera activity launch is flaky on a cold/locked
+    // device; a warm second shot often succeeds. 60s per attempt.
+    for attempt in 0..2 {
+        let _ = tokio::fs::remove_file(&abs).await;
+        let attempt_result = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new("termux-camera-photo")
+                .arg("-o")
+                .arg(&abs)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match attempt_result {
+            Err(_) => {
+                last_err = "timed out after 60s waiting for the camera".to_string();
+            }
+            Ok(Err(e)) => {
+                last_err = format!("could not run termux-camera-photo: {e}");
+            }
+            Ok(Ok(out)) if !out.status.success() => {
+                let snippet: String = String::from_utf8_lossy(&out.stderr).chars().take(300).collect();
+                last_err = format!("exit {} ({snippet})", out.status);
+            }
+            Ok(Ok(_)) => match validate_captured_file(&abs).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e.to_string(),
+            },
+        }
+        tracing::warn!(attempt, error = %last_err, path = %abs.display(), "camera capture attempt failed");
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
-    validate_captured_file(path).await
+    anyhow::bail!("termux-camera-photo failed after 2 attempts: {last_err} — {CAMERA_HINT}")
 }
 
 /// The camera intent can "succeed" yet produce no file (locked screen /
@@ -667,6 +702,15 @@ mod tests {
         assert!(is_home_wifi(Some("HomeNet"), Some("homenet")));
         assert!(!is_home_wifi(Some("Cafe"), Some("HomeNet")));
         assert!(!is_home_wifi(None, Some("HomeNet")));
+    }
+
+    #[test]
+    fn absolute_path_cases() {
+        let abs = absolute_path(std::path::Path::new("/data/photos/x.jpg"));
+        assert_eq!(abs, std::path::PathBuf::from("/data/photos/x.jpg"));
+        let rel = absolute_path(std::path::Path::new("data/photos/x.jpg"));
+        assert!(rel.is_absolute());
+        assert!(rel.ends_with("data/photos/x.jpg"));
     }
 
     #[tokio::test]
