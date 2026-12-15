@@ -561,6 +561,7 @@ pub fn eval_feedback_rules(rules: &[FeedbackRule], source: &str, title: &str, de
     (muted, pinned)
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct LanDevice {
     pub mac: String,

@@ -60,15 +60,11 @@ fn counts_line(counts: &[(String, i64)]) -> String {
 }
 
 pub fn build_daily_text(events: &[StoredEvent], counts: &[(String, i64)]) -> String {
-    let today = timeutil::local_date_str(&timeutil::local_now(0));
-    let _ = today;
-    let mut lines = vec![format!("Yesterday's / today's quiet summary — {}", counts_line(counts)), String::new()];
     if events.is_empty() {
-        lines.push("No new events in the last 24h. All quiet. 🌙".to_string());
-        return lines.join("\n");
+        return "No new events in the last 24h 🌙".to_string();
     }
-    lines.push("Highlights:".to_string());
-    for (rep, titles) in cluster_events(events).iter().take(10) {
+    let mut lines = vec![format!("Last 24h: {}", counts_line(counts))];
+    for (rep, titles) in cluster_events(events).iter().take(6) {
         if titles.len() > 1 {
             lines.push(format!("• {} (×{} similar stories)", rep, titles.len()));
         } else {
@@ -79,17 +75,16 @@ pub fn build_daily_text(events: &[StoredEvent], counts: &[(String, i64)]) -> Str
 }
 
 pub async fn build_weekly_report(db: &crate::storage::sqlite::DbPool) -> String {
-    let mut lines: Vec<String> = vec!["📅 Weekly report (last 7 days)".to_string(), String::new()];
+    let mut lines: Vec<String> = vec!["📅 Weekly (7d)".to_string()];
     match repositories::event_counts_since(db, 7).await {
         Ok(counts) => lines.push(format!("Events: {}", counts_line(&counts))),
         Err(_) => lines.push("Events: n/a".to_string()),
     }
     if let Ok(stats) = repositories::ai_usage_stats(db).await {
         lines.push(format!(
-            "AI: {} calls · {} in / {} out tokens · last model {}",
+            "AI: {} calls · {} tok · {}",
             stats.calls,
-            stats.input_tokens,
-            stats.output_tokens,
+            stats.input_tokens + stats.output_tokens,
             if stats.last_model.is_empty() { "n/a" } else { &stats.last_model }
         ));
     }
@@ -99,44 +94,38 @@ pub async fn build_weekly_report(db: &crate::storage::sqlite::DbPool) -> String 
         let count_of = |k: &str| get(k).map(|s| s.count).unwrap_or(0);
         let sum_down = |k: &str| get(k).map(|st| (st.avg.unwrap_or(0.0) * st.count as f64) as i64).unwrap_or(0);
         lines.push(format!(
-            "Power cuts: {} ({} min total) · ISP downs: {} ({} min total)",
+            "Power: {} cuts ({}m) · ISP: {} downs ({}m)",
             count_of("power_cut"),
             sum_down("power_cut"),
             count_of("isp_down"),
             sum_down("isp_up")
         ));
+        let mut env_parts: Vec<String> = Vec::new();
         if let Some(noise) = get("noise_db") {
-            lines.push(format!(
-                "Noise: avg {:.1} dB · max {:.1} dB over {} samples",
-                noise.avg.unwrap_or(0.0),
-                noise.max.unwrap_or(0.0),
-                noise.count
-            ));
+            env_parts.push(format!("noise {:.0}/{:.0} dB", noise.avg.unwrap_or(0.0), noise.max.unwrap_or(0.0)));
         }
         if let Some(bat) = get("battery_percent") {
-            lines.push(format!(
-                "Battery samples: avg {:.0}% over {} checks",
-                bat.avg.unwrap_or(0.0),
-                bat.count
-            ));
+            env_parts.push(format!("batt avg {:.0}%", bat.avg.unwrap_or(0.0)));
+        }
+        if !env_parts.is_empty() {
+            lines.push(env_parts.join(" · "));
         }
     }
     if let Ok(n) = repositories::count_lan_devices_new_since(db, 7).await {
         if n > 0 {
-            lines.push(format!("New LAN devices this week: {n}"));
+            lines.push(format!("New LAN devices: {n}"));
         }
     }
     // Money (only if tracker has data).
     if let Ok((deb, cred, cnt)) = repositories::transaction_totals_since(db, 7).await {
         if cnt > 0 {
-            lines.push(format!("Money: spent ₹{:.0} · received ₹{:.0} ({cnt} txns)", deb, cred));
+            lines.push(format!("Money: −₹{deb:.0} · +₹{cred:.0} ({cnt})"));
         }
     }
     if let Ok(events) = repositories::events_since(db, 7, 30).await {
         if !events.is_empty() {
-            lines.push(String::new());
-            lines.push("Top topics:".to_string());
-            for (rep, titles) in cluster_events(&events).iter().take(8) {
+            lines.push("Top:".to_string());
+            for (rep, titles) in cluster_events(&events).iter().take(5) {
                 if titles.len() > 1 {
                     lines.push(format!("• {rep} (×{})", titles.len()));
                 } else {
@@ -289,7 +278,7 @@ mod tests {
         assert_eq!(clusters[0].1.len(), 2);
         let text = build_daily_text(&events, &[("rss".into(), 3)]);
         assert!(text.contains("×2 similar"));
-        assert!(build_daily_text(&[], &[]).contains("All quiet"));
+        assert!(build_daily_text(&[], &[]).contains("No new events"));
     }
 
     #[test]

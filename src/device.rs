@@ -208,10 +208,18 @@ pub async fn torch_alert_pattern() {
 // Camera / microphone
 // ---------------------------------------------------------------------------
 
+pub const CAMERA_HINT: &str = "unlock the phone screen, keep Termux in the foreground, and grant Camera permission to the Termux:API app (Settings → Apps → Termux:API → Permissions → Camera)";
+
 pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
+    if !command_exists("termux-camera-photo") {
+        anyhow::bail!(
+            "termux-camera-photo not found — install it with: pkg install termux-api (plus the Termux:API app)"
+        );
+    }
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.ok();
     }
+    let _ = tokio::fs::remove_file(path).await;
     let out = tokio::time::timeout(
         Duration::from_secs(20),
         tokio::process::Command::new("termux-camera-photo")
@@ -223,9 +231,19 @@ pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
     .await
     .context("termux-camera-photo timed out")??;
     if !out.status.success() {
-        anyhow::bail!("termux-camera-photo failed: {}", String::from_utf8_lossy(&out.stderr));
+        let snippet: String = String::from_utf8_lossy(&out.stderr).chars().take(300).collect();
+        anyhow::bail!("termux-camera-photo failed ({snippet}) — {CAMERA_HINT}");
     }
-    Ok(())
+    validate_captured_file(path).await
+}
+
+/// The camera intent can "succeed" yet produce no file (locked screen /
+/// missing permission) — treat empty/missing output as a clear failure.
+pub async fn validate_captured_file(path: &std::path::Path) -> Result<()> {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        _ => anyhow::bail!("termux-camera-photo produced no image — {CAMERA_HINT}"),
+    }
 }
 
 /// Record `seconds` of audio to `path` via Termux:API. Returns path on success.
@@ -649,6 +667,21 @@ mod tests {
         assert!(is_home_wifi(Some("HomeNet"), Some("homenet")));
         assert!(!is_home_wifi(Some("Cafe"), Some("HomeNet")));
         assert!(!is_home_wifi(None, Some("HomeNet")));
+    }
+
+    #[tokio::test]
+    async fn validate_captured_file_cases() {
+        let dir = std::env::temp_dir().join(format!("a10-cam-test-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let missing = dir.join("nope.jpg");
+        assert!(validate_captured_file(&missing).await.is_err());
+        let empty = dir.join("empty.jpg");
+        tokio::fs::write(&empty, b"").await.unwrap();
+        assert!(validate_captured_file(&empty).await.is_err());
+        let good = dir.join("good.jpg");
+        tokio::fs::write(&good, b"\xFF\xD8\xFFfake-jpeg").await.unwrap();
+        assert!(validate_captured_file(&good).await.is_ok());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]

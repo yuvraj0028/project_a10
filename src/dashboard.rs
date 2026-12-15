@@ -61,6 +61,7 @@ li{{margin:.35rem 0}} code{{color:#93c5fd}}</style>
 <div class="card"><h2>🩺 Health</h2><p><code>{health}</code></p>
 <p>⏰ Pending reminders: {pending} · 🤖 AI calls: {ai}</p></div>
 <div class="card"><h2>🌤️ Weather</h2><p>{weather}</p></div>
+<div class="card"><h2>📹 Live camera</h2><p><a href="/stream" style="color:#93c5fd">Watch live feed (/stream)</a> — MJPEG from the phone camera; needs unlocked screen + Termux:API camera permission.</p></div>
 <div class="card"><h2>📰 Latest events</h2><ul>{rows}</ul></div>
 </body></html>"#,
         health = health_line,
@@ -83,6 +84,58 @@ fn weather_summary(json: Option<&str>) -> Option<String> {
     Some(format!("{:.0}°C {desc} {hi}{rain}{aqi}", temp))
 }
 
+/// MJPEG live stream: capture a camera frame, send as multipart chunk,
+/// repeat (~1 fps + capture latency) until the client disconnects or
+/// 5 minutes elapse. Needs the phone screen unlocked (camera intent).
+async fn handle_stream(mut stream: tokio::net::TcpStream) {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if stream.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let frame_path = std::path::PathBuf::from("data/recordings")
+        .join(format!("stream-{}.jpg", nanos % 1_000_000_000));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut failures = 0u32;
+    while std::time::Instant::now() < deadline {
+        match crate::device::capture_photo(&frame_path).await {
+            Ok(()) => {
+                failures = 0;
+                if let Ok(bytes) = tokio::fs::read(&frame_path).await {
+                    let part_header = format!(
+                        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                        bytes.len()
+                    );
+                    if stream.write_all(part_header.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                    if stream.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::debug!(error = %e, failures, "dashboard stream capture failed");
+                if failures >= 10 {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let _ = tokio::fs::remove_file(&frame_path).await;
+}
+
 async fn handle_conn(mut stream: tokio::net::TcpStream, db: DbPool) {
     let mut buf = vec![0u8; 8192];
     let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf)).await {
@@ -94,6 +147,10 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, db: DbPool) {
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
+    if method == "GET" && path == "/stream" {
+        handle_stream(stream).await;
+        return;
+    }
     let (status, body) = if method == "GET" && (path == "/" || path == "/index.html") {
         let health_json = repositories::get_worker_state(&db, "health", "snapshot").await.ok().flatten();
         let health = health_json
@@ -177,5 +234,6 @@ mod tests {
         assert!(!html.contains("<b>Bold</b>"));
         assert!(html.contains("31°C rain"));
         assert!(html.contains("Pending reminders: 3"));
+        assert!(html.contains("/stream"));
     }
 }

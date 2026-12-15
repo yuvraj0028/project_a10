@@ -172,7 +172,7 @@ impl TelegramNotifier {
         photo_bytes: &[u8],
         file_name: &str,
         caption: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         if photo_bytes.is_empty() || photo_bytes.len() > 10 * 1024 * 1024 {
             anyhow::bail!("photo size out of range");
         }
@@ -202,6 +202,60 @@ impl TelegramNotifier {
         if !payload.ok {
             anyhow::bail!(
                 "telegram sendPhoto failed: {}",
+                payload.description.unwrap_or_else(|| "unknown error".to_string())
+            );
+        }
+        let message_id = payload
+            .result
+            .as_ref()
+            .and_then(|r| r.get("message_id"))
+            .and_then(|m| m.as_i64())
+            .unwrap_or(0);
+        Ok(message_id)
+    }
+
+    /// Replace the photo in an existing message (pseudo-live feed: edit the
+    /// same message with a fresh camera frame every few seconds).
+    pub async fn edit_message_media_photo(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        photo_bytes: &[u8],
+        file_name: &str,
+    ) -> Result<()> {
+        if photo_bytes.is_empty() || photo_bytes.len() > 10 * 1024 * 1024 {
+            anyhow::bail!("photo size out of range");
+        }
+        let part = reqwest::multipart::Part::bytes(photo_bytes.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str("image/jpeg")
+            .context("invalid photo mime")?;
+        let media_json = serde_json::to_string(&json!({
+            "type": "photo",
+            "media": "attach://photo"
+        }))
+        .context("media json")?;
+        let form = reqwest::multipart::Form::new()
+            .part("photo", part)
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", message_id.to_string())
+            .text("media", media_json);
+        let url = self.api_url("editMessageMedia");
+        let resp = self
+            .client
+            .post(url)
+            .multipart(form)
+            .send()
+            .await
+            .context("telegram editMessageMedia request failed")?;
+        let status = resp.status();
+        let payload: TgResponse<serde_json::Value> = resp
+            .json()
+            .await
+            .with_context(|| format!("telegram editMessageMedia invalid json (status {status})"))?;
+        if !payload.ok {
+            anyhow::bail!(
+                "telegram editMessageMedia failed: {}",
                 payload.description.unwrap_or_else(|| "unknown error".to_string())
             );
         }

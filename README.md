@@ -151,7 +151,8 @@ for the annotated list). Essentials:
 | `/wake <name>` | Wake-on-LAN a configured target |
 | `/lan`, `/power`, `/spend` | LAN devices, power/ISP history (7d), SMS money ledger (7d/30d + recurring) |
 | `/record start`, `/record stop` | Record microphone audio → Whisper transcript + AI summary (audio deleted after) |
-| `/snapshot` | Capture a plant camera snapshot now |
+| `/snapshot` | Capture a camera snapshot now |
+| `/live start [secs]`, `/live stop` | Pseudo-live camera feed in-chat (one photo message edited with fresh frames every 3–30s); browser MJPEG alternative at dashboard `/stream`. Needs camera permission + unlocked screen |
 | 🎙️ voice note / 📸 photo | Voice: transcribed + interpreted as a command ("pause jobs", "remind me tomorrow 9am…"). Photo: text/tasks extracted (needs `GROQ_VISION_MODEL`); task lines become tomorrow-09:00 reminders |
 | `/pause <name>`, `/resume <name>` | Pause/resume a worker (persisted) |
 

@@ -18,6 +18,7 @@ use crate::timeutil;
 use anyhow::Result;
 use chrono::Utc;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 use tokio::time::Duration;
@@ -39,10 +40,22 @@ pub struct ActiveRecording {
 
 pub type SharedRecording = Arc<Mutex<Option<ActiveRecording>>>;
 
+/// A running pseudo-live camera feed (`/live start`): one Telegram message
+/// whose photo is replaced every few seconds by `run_live_feed`.
+pub struct LiveState {
+    pub started: std::time::Instant,
+    pub frames: Arc<AtomicU64>,
+    pub abort_tx: watch::Sender<bool>,
+}
+
+pub type SharedLive = Arc<Mutex<Option<LiveState>>>;
+
 #[derive(Clone)]
 pub struct CommandCtx {
+    pub tg: Option<Arc<TelegramNotifier>>,
     pub ai: Option<Arc<dyn AIProvider>>,
     pub recorder: SharedRecording,
+    pub live: SharedLive,
     pub record_dir: String,
     pub plant_dir: String,
     pub wol_targets: Vec<String>,
@@ -351,8 +364,10 @@ impl Engine {
             }
 
             let cmd_ctx = CommandCtx {
+                tg: Some(tg.clone()),
                 ai: ai_provider_shared.clone(),
                 recorder: Arc::new(Mutex::new(None)),
+                live: Arc::new(Mutex::new(None)),
                 record_dir: self.config.record_dir.clone(),
                 plant_dir: self.config.plant_dir.clone(),
                 wol_targets: self.config.wol_targets.clone(),
@@ -555,9 +570,9 @@ async fn run_telegram_command_loop(
                 (tg.clone(), db.clone(), state.clone(), node_name.clone(), cmd_ctx.clone());
             let reply: Option<String> = match tokio::spawn(async move {
                 if let Some(text) = &text_c {
-                    Some(handle_command_ctx(text, &node_c, &db_c, &state_c, &ctx_c).await)
+                    Some(handle_command_ctx(text, &node_c, &db_c, &state_c, &ctx_c, chat_id).await)
                 } else if let Some(voice) = &voice_c {
-                    Some(handle_voice(&tg_c, voice, &node_c, &db_c, &state_c, &ctx_c).await)
+                    Some(handle_voice(&tg_c, voice, &node_c, &db_c, &state_c, &ctx_c, chat_id).await)
                 } else if let Some(photos) = &photos_c {
                     if !photos.is_empty() {
                         Some(handle_photo(&tg_c, photos, &node_c, &db_c, &ctx_c).await)
@@ -655,6 +670,7 @@ async fn handle_voice(
     db: &DbPool,
     state: &SharedAgentState,
     ctx: &CommandCtx,
+    chat_id: i64,
 ) -> String {
     let Some(ai) = &ctx.ai else {
         return "🎙️ Voice note received, but AI is not configured (set GROQ_API_KEY to enable transcription).".into();
@@ -677,7 +693,7 @@ async fn handle_voice(
     if cmd == transcript.trim() && !cmd.starts_with('/') {
         return format!("🎙️ Heard: \"{transcript}\"\n\nI didn't recognize a command in that. Try: \"pause jobs\", \"remind me tomorrow 9am …\", \"status\", or send /help.");
     }
-    let inner = handle_command_ctx(&cmd, node_name, db, state, ctx).await;
+    let inner = handle_command_ctx(&cmd, node_name, db, state, ctx, chat_id).await;
     format!("🎙️ Heard: \"{transcript}\"\n\n{inner}")
 }
 
@@ -728,7 +744,7 @@ Then list any tasks/action items, each on its own line starting with '- '. Reply
             }
         }
     }
-    let capped: String = extracted.chars().take(2500).collect();
+    let capped: String = extracted.chars().take(1000).collect();
     let mut out = format!("📸 Extracted text:\n\n{capped}");
     if created > 0 {
         out.push_str(&format!("\n\n📌 Created {created} reminder(s) for tomorrow 09:00. See /reminders."));
@@ -774,10 +790,10 @@ async fn handle_document(
                 let _ = repositories::record_ai_usage(db, "groq", "unknown", None, None).await;
                 return format!("📄 {name} — summary:\n\n{}", summary.trim());
             }
-            Err(e) => return format!("📄 {name} ({} KB) — AI summary failed ({e}). Preview:\n\n{}", bytes.len() / 1024, capped.chars().take(1200).collect::<String>()),
+            Err(e) => return format!("📄 {name} ({} KB) — AI summary failed ({e}). Preview:\n\n{}", bytes.len() / 1024, capped.chars().take(500).collect::<String>()),
         }
     }
-    format!("📄 {name} ({} KB) — preview:\n\n{}", bytes.len() / 1024, capped.chars().take(2000).collect::<String>())
+    format!("📄 {name} ({} KB) — preview:\n\n{}", bytes.len() / 1024, capped.chars().take(600).collect::<String>())
 }
 
 fn parse_rule_arg(rest: &str) -> Option<(String, String)> {
@@ -793,7 +809,7 @@ fn parse_rule_arg(rest: &str) -> Option<(String, String)> {
     }
 }
 
-async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &SharedAgentState, ctx: &CommandCtx) -> String {
+async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &SharedAgentState, ctx: &CommandCtx, chat_id: i64) -> String {
     let parts: Vec<&str> = text.trim().split_whitespace().collect();
     let raw_cmd = parts.first().copied().unwrap_or("").to_lowercase();
     let cmd = raw_cmd.split('@').next().unwrap_or("").trim();
@@ -841,9 +857,8 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
                         Ok(id) => {
                             let local_due = due.with_timezone(&timeutil::local_offset(ctx.local_offset_minutes));
                             format!(
-                                "⏰ Reminder #{id} set: \"{reminder_text}\"\nDue {} ({})",
-                                local_due.format("%a %Y-%m-%d %H:%M"),
-                                due.format("%Y-%m-%d %H:%M UTC")
+                                "⏰ Reminder #{id}: \"{reminder_text}\" — {}",
+                                local_due.format("%a %m-%d %H:%M")
                             )
                         }
                         Err(e) => format!("⚠️ Failed to save reminder: {e}"),
@@ -937,7 +952,7 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
             let t30 = repositories::transaction_totals_since(db, 30).await.unwrap_or((0.0, 0.0, 0));
             let recurring = repositories::recurring_merchants(db, 30, 8).await.unwrap_or_default();
             let mut out = crate::notifications::format::format_spend(t7, t30, &recurring);
-            if let Ok(recent) = repositories::recent_transactions(db, 5).await {
+            if let Ok(recent) = repositories::recent_transactions(db, 3).await {
                 if !recent.is_empty() {
                     out.push_str("\n\nLatest:");
                     for tx in &recent {
@@ -953,7 +968,104 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
             let path = std::path::PathBuf::from(&ctx.plant_dir).join(format!("snapshot-{ts}.jpg"));
             match crate::device::capture_photo(&path).await {
                 Ok(()) => format!("📸 Snapshot saved: {}", path.display()),
-                Err(e) => format!("⚠️ Snapshot failed ({e}). Is Termux:API installed with camera permission?"),
+                Err(e) => format!("⚠️ Snapshot failed: {e}"),
+            }
+        }
+        "/live" => {
+            let action = parts.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
+            let Some(tg) = ctx.tg.clone() else {
+                return "⚠️ Live feed unavailable (Telegram not configured).".to_string();
+            };
+            match action.as_str() {
+                "start" => {
+                    let interval_secs: u64 = parts
+                        .get(2)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(5)
+                        .clamp(3, 30);
+                    {
+                        let slot = ctx.live.lock().await;
+                        if let Some(live) = slot.as_ref() {
+                            return format!(
+                                "🔴 Live feed already running ({} frames in {}s). Send /live stop to end it.",
+                                live.frames.load(Ordering::Relaxed),
+                                live.started.elapsed().as_secs()
+                            );
+                        }
+                    }
+                    let _ = tokio::fs::create_dir_all(&ctx.record_dir).await;
+                    let frame_path =
+                        std::path::PathBuf::from(&ctx.record_dir).join("live-frame.jpg");
+                    if let Err(e) = crate::device::capture_photo(&frame_path).await {
+                        return format!("⚠️ Live start failed: {e}");
+                    }
+                    let bytes = match tokio::fs::read(&frame_path).await {
+                        Ok(b) => b,
+                        Err(e) => return format!("⚠️ Couldn't read captured frame: {e}"),
+                    };
+                    let message_id = match tg
+                        .send_photo(
+                            chat_id,
+                            &bytes,
+                            "live.jpg",
+                            Some("🔴 Live camera feed — the photo updates every few seconds. Send /live stop to end."),
+                        )
+                        .await
+                    {
+                        Ok(id) => id,
+                        Err(e) => return format!("⚠️ Failed to send first live frame: {e}"),
+                    };
+                    let (abort_tx, abort_rx) = watch::channel(false);
+                    let frames = Arc::new(AtomicU64::new(1));
+                    {
+                        let mut slot = ctx.live.lock().await;
+                        *slot = Some(LiveState {
+                            started: std::time::Instant::now(),
+                            frames: frames.clone(),
+                            abort_tx,
+                        });
+                    }
+                    tokio::spawn(run_live_feed(
+                        tg,
+                        chat_id,
+                        message_id,
+                        interval_secs,
+                        abort_rx,
+                        frame_path,
+                        frames,
+                    ));
+                    format!(
+                        "🔴 Live started (every {interval_secs}s). /live stop to end."
+                    )
+                }
+                "stop" => {
+                    let taken = {
+                        let mut slot = ctx.live.lock().await;
+                        slot.take()
+                    };
+                    match taken {
+                        Some(live) => {
+                            let _ = live.abort_tx.send(true);
+                            format!(
+                                "⏹️ Live feed stopped after {}s ({} frames sent).",
+                                live.started.elapsed().as_secs(),
+                                live.frames.load(Ordering::Relaxed)
+                            )
+                        }
+                        None => "ℹ️ No live feed is running. Start one with /live start".to_string(),
+                    }
+                }
+                _ => {
+                    let slot = ctx.live.lock().await;
+                    match slot.as_ref() {
+                        Some(live) => format!(
+                            "🔴 Live feed running: {} frames in {}s. Send /live stop to end it.",
+                            live.frames.load(Ordering::Relaxed),
+                            live.started.elapsed().as_secs()
+                        ),
+                        None => "📹 Live camera feed\n\n/live start [interval_secs 3-30] — stream camera frames into this chat\n/live stop — end the feed\n\nNeeds Termux:API camera permission + unlocked screen. Browser alternative: open the dashboard /stream page (ENABLE_DASHBOARD=true).".to_string(),
+                    }
+                }
             }
         }
         "/record" => {
@@ -978,6 +1090,64 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
         }
         _ => "❓ Unknown command. Send /help to see what's available.".to_string(),
     }
+}
+
+/// Background live-feed loop: capture → editMessageMedia, until aborted or
+/// the camera/Telegram fails 10 times in a row.
+async fn run_live_feed(
+    tg: Arc<TelegramNotifier>,
+    chat_id: i64,
+    message_id: i64,
+    interval_secs: u64,
+    mut abort: watch::Receiver<bool>,
+    frame_path: std::path::PathBuf,
+    frames: Arc<AtomicU64>,
+) {
+    let mut failures = 0u32;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+            changed = abort.changed() => {
+                if changed.is_err() || *abort.borrow() { break; }
+                continue;
+            }
+        }
+        if *abort.borrow() {
+            break;
+        }
+        if let Err(e) = crate::device::capture_photo(&frame_path).await {
+            failures += 1;
+            tracing::warn!(error = %e, failures, "live frame capture failed");
+            if failures >= 10 {
+                let _ = tg.send_message(chat_id, "⏹️ Live feed stopped: camera unavailable for a while — is the phone screen locked?").await;
+                break;
+            }
+            continue;
+        }
+        let bytes = match tokio::fs::read(&frame_path).await {
+            Ok(b) => b,
+            Err(_) => {
+                failures += 1;
+                continue;
+            }
+        };
+        match tg.edit_message_media_photo(chat_id, message_id, &bytes, "live.jpg").await {
+            Ok(()) => {
+                failures = 0;
+                frames.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::warn!(error = %e, failures, "live frame edit failed");
+                if failures >= 10 {
+                    let _ = tg.send_message(chat_id, "⏹️ Live feed stopped: Telegram kept rejecting frame updates.").await;
+                    break;
+                }
+            }
+        }
+    }
+    let _ = tokio::fs::remove_file(&frame_path).await;
+    tracing::info!(chat_id, message_id, "live feed ended");
 }
 
 async fn start_recording(ctx: &CommandCtx) -> String {
@@ -1074,9 +1244,10 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
         }
         Err(e) => format!("(summary failed: {e})"),
     };
-    let transcript_preview: String = transcript.chars().take(1800).collect();
+    let summary_capped: String = summary.chars().take(500).collect();
+    let transcript_preview: String = transcript.chars().take(500).collect();
     format!(
-        "🎤 Recording stopped ({secs}s)\n\n🤖 Summary:\n{summary}\n\n📝 Transcript:\n{transcript_preview}\n\n🔒 Audio deleted after transcription."
+        "🎤 Recording ({secs}s) — audio deleted\n\n{summary_capped}\n\n📝 {transcript_preview}…"
     )
 }
 

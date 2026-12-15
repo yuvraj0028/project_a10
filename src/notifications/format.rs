@@ -139,51 +139,55 @@ fn clean_excerpt(source: &str, excerpt: &str) -> String {
 /// Format a stored event as a clean Telegram notification (plain text, no
 /// parse_mode needed).
 pub fn format_event_notification(ev: &StoredEvent) -> String {
+    // Deliberately compact (<=5 lines): header, title, one short body line,
+    // optional meta line, optional link. No blank lines, no footer — the
+    // source is in the header emoji and priority is in the AI relevance.
     let enr = parse_description(&ev.description);
     let excerpt = clean_excerpt(&ev.source, &enr.excerpt);
-    let has_summary = enr.summary.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let summary = enr.summary.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(header_for(&ev.source, &ev.event_type).to_string());
-    lines.push(ev.title.clone());
+    lines.push(truncate_chars(&ev.title, 140));
 
-    if has_summary {
-        lines.push(String::new());
-        lines.push("🤖 AI summary".to_string());
-        lines.push(enr.summary.clone().unwrap());
+    // Body: AI summary wins; excerpt only when there is no summary.
+    // Skip the excerpt when it merely repeats the title (health events).
+    if let Some(sum) = summary {
+        lines.push(truncate_chars(sum, 220));
+    } else if !excerpt.is_empty() && excerpt != ev.title {
+        // Digest/weekly bodies are already-compact lists; let them breathe.
+        let cap = if matches!(ev.source.as_str(), "digest" | "weekly") { 600 } else { 200 };
+        lines.push(truncate_chars(&excerpt, cap));
     }
 
+    // Meta: category + relevance on a single short line.
+    let mut meta: Vec<String> = Vec::new();
     if let Some(cat) = &enr.category {
-        lines.push(String::new());
-        lines.push(format!("📂 Category: {cat}"));
+        meta.push(format!("📂 {cat}"));
     }
     if let Some(rel) = &enr.relevance {
-        if enr.category.is_none() {
-            lines.push(String::new());
-        }
-        lines.push(format!("⭐ Relevance: {rel}"));
+        meta.push(format!("⭐ {rel}"));
     }
-
-    // Excerpt: skip when it merely repeats the title (health events).
-    if !excerpt.is_empty() && excerpt != ev.title {
-        lines.push(String::new());
-        let cap = if has_summary { 350 } else { 600 };
-        lines.push(truncate_chars(&excerpt, cap));
+    if ev.source == "jobs" {
+        if let Some(idx) = ev.description.find("Match: ") {
+            let num: String = ev.description[idx + "Match: ".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !num.is_empty() {
+                meta.push(format!("🎯 {num}/100"));
+            }
+        }
+    }
+    if !meta.is_empty() {
+        lines.push(meta.join(" · "));
     }
 
     if let Some(url) = &ev.url {
         if !url.trim().is_empty() {
-            lines.push(String::new());
             lines.push(format!("🔗 {}", url.trim()));
         }
     }
-
-    lines.push(String::new());
-    lines.push(format!(
-        "— via {} · priority {}",
-        ev.source,
-        capitalize(&ev.priority)
-    ));
 
     lines.join("\n")
 }
@@ -192,27 +196,16 @@ pub fn format_event_notification(ev: &StoredEvent) -> String {
 // Command reply formatting (/help, /status, /agents, /digest, /cost)
 // ---------------------------------------------------------------------------
 
-pub const HELP_TEXT: &str = "👋 A10 Node — commands\n\n\
-📊 /status — node & worker status\n\
-🤖 /agents — worker details\n\
-📰 /digest — latest events\n\
-📅 /weekly — weekly report preview\n\
+pub const HELP_TEXT: &str = "👋 A10 commands\n\n\
+📊 /status /agents — node & workers\n\
+📰 /digest /weekly — latest & weekly report\n\
 💰 /cost — AI usage\n\
-⏰ /remind 30m <text> · /remind tomorrow 9am <text>\n\
-📋 /reminders — upcoming reminders\n\
-❌ /cancelreminder <id> — cancel a reminder\n\
-🔇 /mute <keyword|source:xxx> — silence matching alerts\n\
-📌 /pin <keyword|source:xxx> — boost matching alerts\n\
-🚀 /wake <name> — wake-on-LAN a target\n\
-🏠 /lan — devices seen on your LAN\n\
-🔌 /power — power/ISP history (7d)\n\
-💸 /spend — money tracker (7d/30d)\n\
-🎙️ Send a voice note or 📸 a photo — I'll act on it\n\
-🎤 /record start|stop — record & summarize audio\n\
-📸 /snapshot — plant camera snapshot now\n\
-⏸️ /pause <worker> — pause a worker\n\
-▶️ /resume <worker> — resume a worker\n\
-❓ /help — this message";
+⏰ /remind 30m <text> · /reminders · /cancelreminder <id>\n\
+🔇 /mute <kw> · 📌 /pin <kw> — silence / boost alerts\n\
+🚀 /wake <name> · 🏠 /lan · 🔌 /power · 💸 /spend\n\
+🎙️ voice note / 📸 photo — just send them\n\
+🎤 /record start|stop · 📸 /snapshot · 🔴 /live start|stop\n\
+⏸️ /pause <w> · ▶️ /resume <w> · ❓ /help";
 
 pub fn humanize_interval(secs: u64) -> String {
     if secs >= 3600 {
@@ -299,19 +292,18 @@ pub fn format_status(
     health: Option<&HealthSnapshot>,
     workers: &[(String, AgentInfo)],
 ) -> String {
+    let pending_str = if pending > 0 {
+        format!(" · {} pending", humanize_number(pending))
+    } else {
+        String::new()
+    };
+    let health_line = match health {
+        Some(h) => h.to_status_line(),
+        None => "n/a".to_string(),
+    };
     let mut lines: Vec<String> = vec![
-        "📊 A10 status".to_string(),
-        format!("Node: {node_name}"),
-        format!("Workers: {}", workers.len()),
-        format!("Pending notifications: {}", humanize_number(pending)),
-        String::new(),
-        "🩺 Health".to_string(),
-        match health {
-            Some(h) => h.to_status_line(),
-            None => "n/a (no snapshot yet)".to_string(),
-        },
-        String::new(),
-        "🤖 Workers".to_string(),
+        format!("📊 {node_name} · {} workers{pending_str}", workers.len()),
+        format!("🩺 {health_line}"),
     ];
     for (name, info) in sorted_workers(workers) {
         lines.push(format!(
@@ -327,43 +319,42 @@ pub fn format_status(
 
 pub fn format_agents(workers: &[(String, AgentInfo)]) -> String {
     if workers.is_empty() {
-        return "🤖 Workers\n\nNo workers registered.".to_string();
+        return "🤖 No workers registered.".to_string();
     }
-    let mut lines: Vec<String> = vec!["🤖 Workers".to_string()];
+    let mut lines: Vec<String> = vec![format!("🤖 Workers ({})", workers.len())];
     for (name, info) in sorted_workers(workers) {
-        lines.push(String::new());
-        lines.push(format!("{} {}", status_emoji(&info.last_status), name));
-        let enabled = if info.enabled { "enabled" } else { "disabled" };
-        lines.push(format!(
-            "Status: {} · {} · every {}",
-            info.last_status.as_str(),
-            enabled,
-            humanize_interval(info.interval_seconds)
-        ));
         let last = info
             .last_execution
-            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+            .map(|t| t.format("%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "never".to_string());
-        lines.push(format!("Last run: {last}"));
-        if let Some(err) = &info.last_error {
-            if !err.is_empty() {
-                lines.push(format!("Last error: {err}"));
-            }
-        }
+        let off = if info.enabled { "" } else { " · off" };
+        let err = info
+            .last_error
+            .as_deref()
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| format!(" · ⚠ {}", truncate_chars(e, 60)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{} {} — {} · every {}{off} · last {last}{err}",
+            status_emoji(&info.last_status),
+            name,
+            info.last_status.as_str(),
+            humanize_interval(info.interval_seconds)
+        ));
     }
     lines.join("\n")
 }
 
 pub fn format_digest(events: &[StoredEvent]) -> String {
     if events.is_empty() {
-        return "📰 Latest events\n\nNo events recorded yet.".to_string();
+        return "📰 No events yet.".to_string();
     }
-    let mut lines: Vec<String> = vec!["📰 Latest events".to_string(), String::new()];
+    let mut lines: Vec<String> = vec!["📰 Latest".to_string()];
     for ev in events {
         lines.push(format!(
-            "• {} {} — {} priority · via {}",
+            "• {} {} — {} · {}",
             source_emoji(&ev.source),
-            ev.title,
+            truncate_chars(&ev.title, 70),
             capitalize(&ev.priority),
             ev.source
         ));
@@ -373,14 +364,14 @@ pub fn format_digest(events: &[StoredEvent]) -> String {
 
 pub fn format_reminders(reminders: &[crate::storage::repositories::Reminder]) -> String {
     if reminders.is_empty() {
-        return "⏰ Reminders\n\nNo upcoming reminders. Add one with /remind 30m <text>".to_string();
+        return "⏰ No upcoming reminders. /remind 30m <text>".to_string();
     }
-    let mut lines = vec!["⏰ Upcoming reminders".to_string(), String::new()];
+    let mut lines = vec!["⏰ Reminders".to_string()];
     for r in reminders {
         let due = crate::timeutil::parse_utc_ts(&r.due_at)
-            .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+            .map(|d| d.format("%m-%d %H:%M").to_string())
             .unwrap_or_else(|| r.due_at.clone());
-        lines.push(format!("• #{} {} — due {}", r.id, r.text, due));
+        lines.push(format!("• #{} {} — {}", r.id, truncate_chars(&r.text, 60), due));
     }
     lines.join("\n")
 }
@@ -388,9 +379,9 @@ pub fn format_reminders(reminders: &[crate::storage::repositories::Reminder]) ->
 pub fn format_rules(rules: &[crate::storage::repositories::FeedbackRule], kind: &str) -> String {
     let (title, icon) = if kind == "pin" { ("Pinned patterns", "📌") } else { ("Muted patterns", "🔇") };
     if rules.is_empty() {
-        return format!("{icon} {title}\n\nNone. Add with /{kind} <keyword> or /{kind} source:<name>");
+        return format!("{icon} {title}: none — /{kind} <kw>");
     }
-    let mut lines = vec![format!("{icon} {title}"), String::new()];
+    let mut lines = vec![format!("{icon} {title}")];
     for r in rules {
         lines.push(format!("• {}:{}", r.match_type, r.pattern));
     }
@@ -399,11 +390,11 @@ pub fn format_rules(rules: &[crate::storage::repositories::FeedbackRule], kind: 
 
 pub fn format_lan(devices: &[crate::storage::repositories::LanDevice]) -> String {
     if devices.is_empty() {
-        return "🏠 LAN devices\n\nNone seen yet (sentinel may be disabled).".to_string();
+        return "🏠 LAN: no devices seen (sentinel off?)".to_string();
     }
-    let mut lines = vec!["🏠 LAN devices".to_string(), String::new()];
-    for d in devices.iter().take(30) {
-        lines.push(format!("• {} — {} (first {}, last {})", d.ip, d.mac, short_ts(&d.first_seen), short_ts(&d.last_seen)));
+    let mut lines = vec![format!("🏠 LAN ({})", devices.len())];
+    for d in devices.iter().take(15) {
+        lines.push(format!("• {} {} · {}", d.ip, d.mac, short_ts(&d.last_seen)));
     }
     lines.join("\n")
 }
@@ -415,13 +406,13 @@ fn short_ts(s: &str) -> String {
 }
 
 pub fn format_power(stats: &[crate::storage::repositories::SensorStats], new_lan: i64) -> String {
-    let find = |kind: &str| stats.iter().find(|s| s.kind == kind).map(|s| s.count).unwrap_or(0);
+    let get = |kind: &str| stats.iter().find(|s| s.kind == kind);
+    let mins = |kind: &str| get(kind).map(|s| (s.avg.unwrap_or(0.0) * s.count as f64) as i64).unwrap_or(0);
+    let cnt = |kind: &str| get(kind).map(|s| s.count).unwrap_or(0);
     format!(
-        "🔌 Power & network (7d)\n\nPower cuts: {}\nPower restored: {}\nInternet down events: {}\nInternet back events: {}\nNew LAN devices: {}",
-        find("power_cut"),
-        find("power_restored"),
-        find("isp_down"),
-        find("isp_up"),
+        "🔌 Power/ISP (7d)\nCuts: {} ({}m) · Internet down: {} ({}m)\n🏠 New LAN devices: {}",
+        cnt("power_cut"), mins("power_cut"),
+        cnt("isp_down"), mins("isp_up"),
         new_lan
     )
 }
@@ -433,13 +424,13 @@ pub fn format_spend(
 ) -> String {
     let money = |v: f64| format!("₹{}", humanize_number(v.round() as i64));
     let mut out = format!(
-        "💸 Money tracker\n\nLast 7 days — spent {} · received {} ({} txns)\nLast 30 days — spent {} · received {} ({} txns)",
+        "💸 Money\n7d: −{} · +{} ({})\n30d: −{} · +{} ({})",
         money(totals7.0), money(totals7.1), totals7.2, money(totals30.0), money(totals30.1), totals30.2
     );
     if !recurring.is_empty() {
-        out.push_str("\n\n🔁 Recurring debits (30d):");
-        for m in recurring.iter().take(8) {
-            out.push_str(&format!("\n• {} — {}× · {}", m.merchant, m.count, money(m.total_debit)));
+        out.push_str("\n🔁 Recurring:");
+        for m in recurring.iter().take(5) {
+            out.push_str(&format!("\n• {} ×{} {}", m.merchant, m.count, money(m.total_debit)));
         }
     }
     out
@@ -447,11 +438,11 @@ pub fn format_spend(
 
 pub fn format_cost(stats: &AiUsageStats) -> String {
     format!(
-        "💰 AI usage\n\nCalls: {}\nInput tokens: {}\nOutput tokens: {}\nLast model: {}",
+        "💰 AI: {} calls · {} in · {} out\n{}",
         humanize_number(stats.calls),
         humanize_number(stats.input_tokens),
         humanize_number(stats.output_tokens),
-        if stats.last_model.is_empty() { "n/a" } else { &stats.last_model }
+        if stats.last_model.is_empty() { "model n/a".to_string() } else { stats.last_model.clone() }
     )
 }
 
@@ -483,12 +474,13 @@ mod tests {
         ));
         assert!(out.starts_with("📰 New article"), "got:\n{out}");
         assert!(out.contains("Announcing Rust 1.100.1"));
-        assert!(out.contains("🤖 AI summary"));
+        assert!(!out.contains("🤖 AI summary"), "heading clutter removed:\n{out}");
+        assert!(out.lines().count() <= 5, "alert must be <=5 lines:\n{out}");
         assert!(out.contains("Rust 1.100.1 is out"));
-        assert!(out.contains("📂 Category: software release"));
-        assert!(out.contains("⭐ Relevance: High"));
+        assert!(out.contains("📂 software release · ⭐ High"));
+        
         assert!(out.contains("🔗 https://blog.rust-lang.org/x"));
-        assert!(out.contains("— via rss · priority High"));
+        assert!(!out.contains("priority"), "footer clutter removed:\n{out}");
         assert!(!out.contains("[A10]"));
         assert!(!out.contains("AI Summary:"));
     }
@@ -506,7 +498,7 @@ mod tests {
         assert!(out.contains("📰 New article"));
         assert!(!out.contains("🤖"));
         assert!(out.contains("An excerpt about distributed systems"));
-        assert!(out.contains("priority Low"));
+        assert!(!out.contains("priority"));
     }
 
     #[test]
@@ -580,21 +572,21 @@ mod tests {
             ..Default::default()
         };
         let status = format_status("a10", 0, Some(&health), &workers);
-        assert!(status.contains("📊 A10 status"), "got:\n{status}");
-        assert!(status.contains("🩺 Health"));
-        assert!(status.contains("db=ok · network=ok · memory=42% · battery=79%"));
+        assert!(status.contains("📊 a10 · 2 workers"), "got:\n{status}");
+        assert!(status.contains("🩺 db=ok"));
+        assert!(status.contains("db=ok · net=ok · mem=42% · batt=79%"));
         assert!(status.contains("🟢 github — idle · every 30m"));
         assert!(status.contains("🔴 rss — error · every 1h"));
         assert!(!status.contains("1800s"));
 
         let agents = format_agents(&workers);
         assert!(agents.contains("🤖 Workers"));
-        assert!(agents.contains("Last error: feed timeout"));
-        assert!(agents.contains("enabled · every 30m"));
+        assert!(agents.contains("⚠ feed timeout"));
+        assert!(agents.contains("🟢 github — idle · every 30m · last"));
 
         let none_status = format_status("a10", 3, None, &[]);
-        assert!(none_status.contains("n/a (no snapshot yet)"));
-        assert!(none_status.contains("Pending notifications: 3"));
+        assert!(none_status.contains("🩺 n/a"));
+        assert!(none_status.contains("3 pending"));
     }
 
     #[test]
@@ -604,10 +596,10 @@ mod tests {
             ev("github", "new_release", "o/r released v1", "d", "medium", None),
         ];
         let digest = format_digest(&events);
-        assert!(digest.contains("📰 Latest events"));
-        assert!(digest.contains("📰 Post A — High priority · via rss"));
-        assert!(digest.contains("🚀 o/r released v1 — Medium priority · via github"));
-        assert!(format_digest(&[]).contains("No events recorded yet."));
+        assert!(digest.contains("📰 Latest"));
+        assert!(digest.contains("📰 Post A — High · rss"));
+        assert!(digest.contains("🚀 o/r released v1 — Medium · github"));
+        assert!(format_digest(&[]).contains("No events yet."));
 
         let cost = format_cost(&AiUsageStats {
             calls: 1234,
@@ -615,12 +607,13 @@ mod tests {
             output_tokens: 1011,
             last_model: "allam-2-7b".to_string(),
         });
-        assert!(cost.contains("💰 AI usage"));
-        assert!(cost.contains("Calls: 1,234"));
-        assert!(cost.contains("Input tokens: 56,789"));
+        assert!(cost.contains("💰 AI: 1,234 calls"));
+        
+        assert!(cost.contains("56,789 in · 1,011 out"));
 
         assert!(HELP_TEXT.contains("/status"));
         assert!(HELP_TEXT.contains("/pause"));
+        assert!(HELP_TEXT.lines().count() <= 11, "help must stay compact:\n{HELP_TEXT}");
     }
 
     #[test]
