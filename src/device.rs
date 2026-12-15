@@ -557,6 +557,34 @@ pub fn wav_convert_args(input: &std::path::Path, output: &std::path::Path) -> Ve
     ]
 }
 
+/// Wait until a file's size stops changing (recorder finalizing in the
+/// background after the CLI exits) or the timeout elapses.
+/// Returns the last observed size (0 when the file is missing).
+pub async fn wait_file_stable(path: &std::path::Path, timeout_secs: u64) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut last: Option<u64> = None;
+    let mut stable_samples = 0u32;
+    loop {
+        let size = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
+        match last {
+            Some(prev) if prev == size && size > 0 => {
+                stable_samples += 1;
+                if stable_samples >= 2 {
+                    return size;
+                }
+            }
+            _ => {
+                stable_samples = 0;
+            }
+        }
+        last = Some(size);
+        if std::time::Instant::now() >= deadline {
+            return size;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 pub async fn convert_to_wav(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
     if !command_exists("ffmpeg") {
         anyhow::bail!("ffmpeg not installed");

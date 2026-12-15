@@ -1204,23 +1204,27 @@ async fn start_recording(ctx: &CommandCtx) -> String {
     "🎙️ Recording started. Send /record stop when done — I'll transcribe + summarize it.".to_string()
 }
 
-/// Returns (bytes, filename) ready for Whisper: WAV via ffmpeg when
-/// available (deleted right after reading into memory), otherwise the
-/// original bytes named .mp4 (what an .m4a container actually is).
-async fn prepare_transcription_bytes(path: &std::path::Path, original: &[u8]) -> (Vec<u8>, String) {
-    if crate::device::command_exists("ffmpeg") {
-        let wav_path = path.with_extension("wav");
-        if crate::device::convert_to_wav(path, &wav_path).await.is_ok() {
-            if let Ok(wav) = tokio::fs::read(&wav_path).await {
-                if !wav.is_empty() {
-                    let _ = tokio::fs::remove_file(&wav_path).await;
-                    return (wav, "recording.wav".to_string());
-                }
-            }
-            let _ = tokio::fs::remove_file(&wav_path).await;
-        }
+/// Converts a recording to 16kHz mono WAV bytes for Whisper (raw
+/// .m4a/AMR uploads are rejected by Groq). The WAV temp file is deleted
+/// right after reading into memory. Errors carry ffmpeg's own message so
+/// failures are diagnosable from Telegram/logs instead of a generic
+/// file-type rejection from the Whisper endpoint.
+async fn prepare_transcription_bytes(path: &std::path::Path) -> Result<(Vec<u8>, String), String> {
+    if !crate::device::command_exists("ffmpeg") {
+        return Err("ffmpeg not found in PATH — run: pkg install -y ffmpeg".to_string());
     }
-    (original.to_vec(), "recording.mp4".to_string())
+    let wav_path = path.with_extension("wav");
+    crate::device::convert_to_wav(path, &wav_path)
+        .await
+        .map_err(|e| format!("ffmpeg conversion failed: {e}"))?;
+    let wav = tokio::fs::read(&wav_path)
+        .await
+        .map_err(|e| format!("could not read converted wav: {e}"))?;
+    let _ = tokio::fs::remove_file(&wav_path).await;
+    if wav.is_empty() {
+        return Err("ffmpeg produced an empty wav (recording may not have finalized)".to_string());
+    }
+    Ok((wav, "recording.wav".to_string()))
 }
 
 /// Stop termux-microphone-record gracefully: SIGINT is what Ctrl+C does in
@@ -1228,23 +1232,25 @@ async fn prepare_transcription_bytes(path: &std::path::Path, original: &[u8]) ->
 /// leaves an unplayable file (missing moov/header) that neither ffmpeg nor
 /// Whisper can use. Falls back to kill after 5s.
 async fn stop_recording_process(child: &mut tokio::process::Child) {
+    // Staged: SIGINT (graceful finalize) -> SIGTERM -> SIGKILL.
     if let Some(pid) = child.id() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::process::Command::new("kill")
-                .arg("-INT")
-                .arg(pid.to_string())
-                .output(),
-        )
-        .await;
-    }
-    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(_) => {}
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        for signal in ["-INT", "-TERM"] {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::process::Command::new("kill")
+                    .arg(signal)
+                    .arg(pid.to_string())
+                    .output(),
+            )
+            .await;
+            if matches!(tokio::time::timeout(Duration::from_secs(3), child.wait()).await, Ok(Ok(_))) {
+                return;
+            }
+            tracing::warn!(signal, "recorder did not exit; escalating stop signal");
         }
     }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
@@ -1257,8 +1263,9 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     };
     let secs = active.started.elapsed().as_secs();
     stop_recording_process(&mut active.child).await;
-    // Small grace period for the encoder to flush.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The API app may keep finalizing the file after the CLI exits — wait
+    // for the size to stabilize before reading/converting.
+    crate::device::wait_file_stable(&active.path, 15).await;
 
     let bytes = match tokio::fs::read(&active.path).await {
         Ok(b) if !b.is_empty() => b,
@@ -1271,20 +1278,20 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
             bytes.len() / 1024
         );
     };
-    // Whisper rejects raw .m4a uploads ("invalid file type"); transcode to
-    // WAV via ffmpeg when available, else upload as .mp4 (same container).
-    let (upload_bytes, upload_name) = prepare_transcription_bytes(&active.path, &bytes).await;
-    if upload_name == "recording.mp4" {
-        if let Some(brand) = crate::device::container_brand(&bytes) {
-            if brand.starts_with("3gp") {
-                return format!(
-                    "⚠️ Recording is AMR/3GP audio (brand {brand}), which Whisper rejects — and ffmpeg isn't available to convert it. Run: pkg install -y ffmpeg\nAudio kept at {} ({} KB).",
-                    active.path.display(),
-                    bytes.len() / 1024
-                );
-            }
+    // Whisper rejects raw .m4a/AMR uploads ("invalid file type"); transcode
+    // to WAV via ffmpeg and surface ffmpeg's own error on failure.
+    let (upload_bytes, upload_name) = match prepare_transcription_bytes(&active.path).await {
+        Ok(v) => v,
+        Err(conv_err) => {
+            let brand = crate::device::container_brand(&bytes).unwrap_or_else(|| "unknown".to_string());
+            tracing::warn!(error = %conv_err, brand = %brand, "recording conversion failed");
+            return format!(
+                "⚠️ Couldn't convert the recording for transcription ({conv_err}; container brand: {brand}).\nAudio kept at {} ({} KB).",
+                active.path.display(),
+                bytes.len() / 1024
+            );
         }
-    }
+    };
     let transcript = match tokio::time::timeout(Duration::from_secs(120), ai.transcribe(&upload_bytes, &upload_name)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
