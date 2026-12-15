@@ -63,7 +63,7 @@ pub fn build_daily_text(events: &[StoredEvent], counts: &[(String, i64)]) -> Str
     if events.is_empty() {
         return "No new events in the last 24h 🌙".to_string();
     }
-    let mut lines = vec![format!("Last 24h: {}", counts_line(counts))];
+    let mut lines = vec![format!("Last 24h: {}", counts_line(counts)), String::new()];
     for (rep, titles) in cluster_events(events).iter().take(6) {
         if titles.len() > 1 {
             lines.push(format!("• {} (×{} similar stories)", rep, titles.len()));
@@ -75,7 +75,7 @@ pub fn build_daily_text(events: &[StoredEvent], counts: &[(String, i64)]) -> Str
 }
 
 pub async fn build_weekly_report(db: &crate::storage::sqlite::DbPool) -> String {
-    let mut lines: Vec<String> = vec!["📅 Weekly (7d)".to_string()];
+    let mut lines: Vec<String> = Vec::new();
     match repositories::event_counts_since(db, 7).await {
         Ok(counts) => lines.push(format!("Events: {}", counts_line(&counts))),
         Err(_) => lines.push("Events: n/a".to_string()),
@@ -124,6 +124,7 @@ pub async fn build_weekly_report(db: &crate::storage::sqlite::DbPool) -> String 
     }
     if let Ok(events) = repositories::events_since(db, 7, 30).await {
         if !events.is_empty() {
+            lines.push(String::new());
             lines.push("Top:".to_string());
             for (rep, titles) in cluster_events(&events).iter().take(5) {
                 if titles.len() > 1 {
