@@ -832,6 +832,27 @@ fn is_task_line(line: &str) -> bool {
     t.starts_with("- ") || t.starts_with("* ") || t.starts_with('•') || t.starts_with("[ ]") || t.starts_with("- [ ]")
 }
 
+pub(crate) fn is_pdf_document(name: &str, mime: Option<&str>) -> bool {
+    name.to_lowercase().ends_with(".pdf")
+        || mime.map(|m| m.eq_ignore_ascii_case("application/pdf")).unwrap_or(false)
+}
+
+/// Extract text from in-memory PDF bytes via pdftotext (poppler) using a
+/// temp file, cleaned up afterwards. None when poppler is missing or the
+/// PDF yields no text.
+async fn pdf_extract_from_bytes(bytes: &[u8], ctx: &CommandCtx) -> Option<String> {
+    if !crate::device::command_exists("pdftotext") {
+        return None;
+    }
+    let _ = tokio::fs::create_dir_all(&ctx.record_dir).await;
+    let tmp_path = std::path::PathBuf::from(&ctx.record_dir)
+        .join(format!("doc-{}.pdf", Utc::now().timestamp()));
+    tokio::fs::write(&tmp_path, bytes).await.ok()?;
+    let text = crate::device::run_cmd("pdftotext", &[tmp_path.to_string_lossy().as_ref(), "-"], 30).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    text.filter(|t| !t.trim().is_empty())
+}
+
 async fn handle_document(
     tg: &TelegramNotifier,
     doc: &crate::notifications::telegram::TgDocument,
@@ -851,13 +872,24 @@ async fn handle_document(
         || ["txt", "md", "log", "csv", "json"]
             .iter()
             .any(|ext| name.to_lowercase().ends_with(&format!(".{ext}")));
-    if !is_text {
+    let text = if is_pdf_document(&name, doc.mime_type.as_deref()) {
+        match pdf_extract_from_bytes(&bytes, ctx).await {
+            Some(t) => t,
+            None => {
+                return format!(
+                    "📄 Received {name} ({} KB), but I couldn't extract its text — is poppler installed (pkg install poppler)?",
+                    bytes.len() / 1024
+                );
+            }
+        }
+    } else if is_text {
+        String::from_utf8_lossy(&bytes).to_string()
+    } else {
         return format!(
-            "📄 Received {name} ({} KB). I can summarize text files (.txt/.md/.log) directly, and photos via vision — PDFs need pdftotext on the phone (pkg install poppler).",
+            "📄 Received {name} ({} KB). I can summarize text files (.txt/.md/.log) and PDFs (via poppler) directly, and photos via vision.",
             bytes.len() / 1024
         );
-    }
-    let text = String::from_utf8_lossy(&bytes).to_string();
+    };
     let capped: String = text.chars().take(6000).collect();
     let ai_allowed = ctx.ai.is_some() && ai_budget_exceeded(db, ctx).await.is_none();
     if let (Some(ai), true) = (&ctx.ai, ai_allowed) {
@@ -1507,6 +1539,14 @@ mod tests {
         assert_eq!(voice_to_command("wake pc"), "/wake pc");
         assert_eq!(voice_to_command("list my reminders"), "/reminders");
         assert_eq!(voice_to_command("some random sentence"), "some random sentence");
+    }
+
+    #[test]
+    fn pdf_document_detection() {
+        assert!(is_pdf_document("Report.PDF", None));
+        assert!(is_pdf_document("report", Some("application/pdf")));
+        assert!(!is_pdf_document("notes.txt", Some("text/plain")));
+        assert!(!is_pdf_document("archive.zip", None));
     }
 
     #[test]
