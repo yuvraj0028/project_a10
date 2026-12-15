@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const GROQ_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_TRANSCRIBE_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 const SYSTEM_PROMPT: &str = "You are a concise technical analyst for a personal automation node. \
 Reply ONLY in exactly this format:\nCategory: <short category>\nRelevance: low|medium|high|critical\nSummary: <2-3 sentence summary, plain text>";
 const MAX_ATTEMPTS: u32 = 3;
@@ -17,6 +18,8 @@ pub struct GroqProvider {
     client: Client,
     api_key: String,
     pub model: String,
+    pub whisper_model: String,
+    pub vision_model: Option<String>,
     pub max_tokens: u32,
     min_interval: Duration,
     last_call: std::sync::Arc<Mutex<Option<Instant>>>,
@@ -49,10 +52,22 @@ impl GroqProvider {
             client,
             api_key,
             model,
+            whisper_model: "whisper-large-v3-turbo".to_string(),
+            vision_model: None,
             max_tokens: max_tokens.max(64),
             min_interval: Duration::from_millis(min_interval_ms),
             last_call: std::sync::Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn with_whisper_model(mut self, model: String) -> Self {
+        self.whisper_model = model;
+        self
+    }
+
+    pub fn with_vision_model(mut self, model: Option<String>) -> Self {
+        self.vision_model = model;
+        self
     }
 
     /// Client-side pacing: never send two requests closer than min_interval.
@@ -205,6 +220,114 @@ impl AIProvider for GroqProvider {
         }
 
         anyhow::bail!("{last_error}")
+    }
+
+    async fn transcribe(&self, audio: &[u8], file_name: &str) -> Result<String> {
+        if audio.is_empty() || audio.len() > 25 * 1024 * 1024 {
+            anyhow::bail!("audio size out of range for transcription");
+        }
+        self.wait_for_slot().await;
+        let mime = mime_for_filename(file_name);
+        let part = reqwest::multipart::Part::bytes(audio.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime)
+            .context("invalid mime for transcription upload")?;
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("model", self.whisper_model.clone())
+            .text("response_format", "json");
+        let resp = self
+            .client
+            .post(GROQ_TRANSCRIBE_URL)
+            .bearer_auth(&self.api_key)
+            .multipart(form)
+            .send()
+            .await
+            .context("groq transcription request failed")?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = body_text.chars().take(300).collect();
+            anyhow::bail!("groq transcription failed status={status} body={snippet}");
+        }
+        let value: Value =
+            serde_json::from_str(&body_text).context("transcription response was not json")?;
+        let text = value
+            .get("text")
+            .and_then(|t| t.as_str())
+            .context("transcription response missing text")?
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            anyhow::bail!("transcription returned empty text");
+        }
+        Ok(text)
+    }
+
+    async fn analyze_image(
+        &self,
+        image: &[u8],
+        mime: &str,
+        prompt: &str,
+    ) -> Result<AnalysisResult> {
+        let Some(model) = self.vision_model.clone() else {
+            anyhow::bail!("vision model not configured (set GROQ_VISION_MODEL)");
+        };
+        self.wait_for_slot().await;
+        let data_url = format!(
+            "data:{};base64,{}",
+            if mime.trim().is_empty() { "image/jpeg" } else { mime },
+            crate::device::base64_encode(image)
+        );
+        let payload = json!({
+            "model": model,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]}
+            ],
+            "temperature": 0.2,
+            "max_tokens": self.max_tokens,
+        });
+        let resp = self
+            .client
+            .post(GROQ_URL)
+            .bearer_auth(&self.api_key)
+            .json(&payload)
+            .send()
+            .await
+            .context("groq vision request failed")?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = body_text.chars().take(300).collect();
+            anyhow::bail!("groq vision failed status={status} body={snippet}");
+        }
+        let value: Value =
+            serde_json::from_str(&body_text).context("vision response was not json")?;
+        let mut result = parse_groq_response(&value)?;
+        if result.model == "unknown" {
+            result.model = model;
+        }
+        Ok(result)
+    }
+}
+
+pub fn mime_for_filename(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+        "audio/ogg"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".mp4") {
+        "audio/mp4"
+    } else {
+        "audio/ogg"
     }
 }
 

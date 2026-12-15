@@ -92,14 +92,16 @@ async fn collect(ctx: &AgentContext) -> HealthSnapshot {
     .unwrap_or(false);
 
     let mem_used_percent = read_mem_used_percent().await;
-    let battery_percent = read_battery_percent().await;
+    let bat = crate::device::battery_info().await;
 
     HealthSnapshot {
         checked_at: Utc::now(),
         db_ok,
         network_ok,
         mem_used_percent,
-        battery_percent,
+        battery_percent: bat.percentage,
+        battery_plugged: bat.plugged,
+        battery_status: bat.status,
     }
 }
 
@@ -283,6 +285,7 @@ mod tests {
             network_ok: true,
             mem_used_percent: Some(50),
             battery_percent: Some(80),
+            ..Default::default()
         };
         let mut prev = HashMap::new();
         prev.insert("db".to_string(), "clear".to_string());
@@ -311,6 +314,7 @@ mod tests {
             network_ok: true,
             mem_used_percent: Some(10),
             battery_percent: Some(15),
+            ..Default::default()
         };
         let (events, _) = evaluate(&snap, &HashMap::new(), 5000);
         assert_eq!(events.len(), 1);

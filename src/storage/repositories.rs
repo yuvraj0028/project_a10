@@ -395,6 +395,437 @@ pub async fn prune_old_data(pool: &DbPool, retention_days: u64) -> Result<PruneS
     })
 }
 
+// ---------------------------------------------------------------------------
+// Automation backlog storage: reminders, feedback rules, LAN, sensors,
+// SMS money ledger, inbox seen-files, reporting queries.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Reminder {
+    pub id: i64,
+    pub text: String,
+    pub due_at: String, // %Y-%m-%dT%H:%M:%SZ (UTC)
+    pub status: String,
+}
+
+fn row_to_reminder(row: &sqlx::sqlite::SqliteRow) -> Reminder {
+    Reminder {
+        id: row.get("id"),
+        text: row.get("text"),
+        due_at: row.get("due_at"),
+        status: row.get("status"),
+    }
+}
+
+pub async fn create_reminder(pool: &DbPool, text: &str, due_at_rfc3339: &str) -> Result<i64> {
+    let res = sqlx::query(
+        "INSERT INTO reminders (text, due_at) VALUES (?1, ?2)",
+    )
+    .bind(text)
+    .bind(due_at_rfc3339)
+    .execute(pool)
+    .await
+    .context("failed to create reminder")?;
+    Ok(res.last_insert_rowid())
+}
+
+pub async fn list_reminders(pool: &DbPool, status: &str, limit: i64) -> Result<Vec<Reminder>> {
+    let rows = sqlx::query(
+        "SELECT id, text, due_at, status FROM reminders WHERE status=?1 ORDER BY due_at ASC LIMIT ?2",
+    )
+    .bind(status)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to list reminders")?;
+    Ok(rows.iter().map(row_to_reminder).collect())
+}
+
+pub async fn due_reminders(pool: &DbPool, now_rfc3339: &str, limit: i64) -> Result<Vec<Reminder>> {
+    let rows = sqlx::query(
+        "SELECT id, text, due_at, status FROM reminders WHERE status='pending' AND due_at <= ?1 ORDER BY due_at ASC LIMIT ?2",
+    )
+    .bind(now_rfc3339)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to list due reminders")?;
+    Ok(rows.iter().map(row_to_reminder).collect())
+}
+
+pub async fn set_reminder_status(pool: &DbPool, id: i64, status: &str) -> Result<bool> {
+    let res = sqlx::query("UPDATE reminders SET status=?2 WHERE id=?1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .context("failed to update reminder")?;
+    Ok(res.rows_affected() > 0)
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedbackRule {
+    pub kind: String,       // mute|pin
+    pub match_type: String, // keyword|source
+    pub pattern: String,
+}
+
+pub async fn add_feedback_rule(pool: &DbPool, kind: &str, match_type: &str, pattern: &str) -> Result<bool> {
+    let normalized = pattern.trim().to_lowercase();
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    let res = sqlx::query(
+        "INSERT INTO feedback_rules (kind, match_type, pattern) VALUES (?1, ?2, ?3) ON CONFLICT(kind, match_type, pattern) DO NOTHING",
+    )
+    .bind(kind)
+    .bind(match_type)
+    .bind(&normalized)
+    .execute(pool)
+    .await
+    .context("failed to add feedback rule")?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn remove_feedback_rule(pool: &DbPool, kind: &str, match_type: &str, pattern: &str) -> Result<bool> {
+    let normalized = pattern.trim().to_lowercase();
+    let res = sqlx::query(
+        "DELETE FROM feedback_rules WHERE kind=?1 AND match_type=?2 AND pattern=?3",
+    )
+    .bind(kind)
+    .bind(match_type)
+    .bind(&normalized)
+    .execute(pool)
+    .await
+    .context("failed to remove feedback rule")?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn list_feedback_rules(pool: &DbPool, kind: Option<&str>) -> Result<Vec<FeedbackRule>> {
+    let rows = match kind {
+        Some(k) => {
+            sqlx::query(
+                "SELECT kind, match_type, pattern FROM feedback_rules WHERE kind=?1 ORDER BY match_type, pattern",
+            )
+            .bind(k)
+            .fetch_all(pool)
+            .await
+        }
+        None => {
+            sqlx::query(
+                "SELECT kind, match_type, pattern FROM feedback_rules ORDER BY kind, match_type, pattern",
+            )
+            .fetch_all(pool)
+            .await
+        }
+    }
+    .context("failed to list feedback rules")?;
+    Ok(rows
+        .iter()
+        .map(|r| FeedbackRule {
+            kind: r.get("kind"),
+            match_type: r.get("match_type"),
+            pattern: r.get("pattern"),
+        })
+        .collect())
+}
+
+/// (muted, pinned) for an event-like triple. Rules are few; loading all is fine.
+pub async fn feedback_match(
+    pool: &DbPool,
+    source: &str,
+    title: &str,
+    description: &str,
+) -> Result<(bool, bool)> {
+    let rules = list_feedback_rules(pool, None).await.unwrap_or_default();
+    Ok(eval_feedback_rules(&rules, source, title, description))
+}
+
+pub fn eval_feedback_rules(rules: &[FeedbackRule], source: &str, title: &str, description: &str) -> (bool, bool) {
+    let haystack = format!("{title} {description}").to_lowercase();
+    let mut muted = false;
+    let mut pinned = false;
+    for rule in rules {
+        let hit = match rule.match_type.as_str() {
+            "source" => source.eq_ignore_ascii_case(&rule.pattern),
+            _ => haystack.contains(&rule.pattern),
+        };
+        if hit && rule.kind == "mute" {
+            muted = true;
+        }
+        if hit && rule.kind == "pin" {
+            pinned = true;
+        }
+    }
+    (muted, pinned)
+}
+
+#[derive(Debug, Clone)]
+pub struct LanDevice {
+    pub mac: String,
+    pub ip: String,
+    pub first_seen: String,
+    pub last_seen: String,
+}
+
+/// Upserts a LAN device; returns true when this MAC was never seen before.
+pub async fn upsert_lan_device(pool: &DbPool, ip: &str, mac: &str) -> Result<bool> {
+    let mac = mac.trim().to_lowercase();
+    let existing: Option<String> =
+        sqlx::query("SELECT mac FROM lan_devices WHERE mac=?1")
+            .bind(&mac)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.get::<String, _>("mac"));
+    sqlx::query(
+        r#"INSERT INTO lan_devices (mac, ip, first_seen, last_seen)
+           VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+           ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip, last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now')"#,
+    )
+    .bind(&mac)
+    .bind(ip)
+    .execute(pool)
+    .await
+    .context("failed to upsert lan device")?;
+    Ok(existing.is_none())
+}
+
+pub async fn list_lan_devices(pool: &DbPool, limit: i64) -> Result<Vec<LanDevice>> {
+    let rows = sqlx::query(
+        "SELECT mac, ip, first_seen, last_seen FROM lan_devices ORDER BY last_seen DESC LIMIT ?1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to list lan devices")?;
+    Ok(rows
+        .iter()
+        .map(|r| LanDevice {
+            mac: r.get("mac"),
+            ip: r.get("ip"),
+            first_seen: r.get("first_seen"),
+            last_seen: r.get("last_seen"),
+        })
+        .collect())
+}
+
+pub async fn count_lan_devices_new_since(pool: &DbPool, days: i64) -> Result<i64> {
+    let modifier = format!("-{} days", days.max(1));
+    let row = sqlx::query(
+        "SELECT COUNT(*) as c FROM lan_devices WHERE first_seen >= datetime('now', ?1)",
+    )
+    .bind(&modifier)
+    .fetch_one(pool)
+    .await
+    .context("failed to count new lan devices")?;
+    Ok(row.get::<i64, _>("c"))
+}
+
+pub async fn insert_sensor_sample(pool: &DbPool, kind: &str, value: Option<f64>, meta: Option<&str>) -> Result<()> {
+    sqlx::query("INSERT INTO sensor_samples (kind, value, meta) VALUES (?1, ?2, ?3)")
+        .bind(kind)
+        .bind(value)
+        .bind(meta)
+        .execute(pool)
+        .await
+        .context("failed to insert sensor sample")?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SensorStats {
+    pub kind: String,
+    pub count: i64,
+    pub avg: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+pub async fn sensor_stats_since(pool: &DbPool, days: i64) -> Result<Vec<SensorStats>> {
+    let modifier = format!("-{} days", days.max(1));
+    let rows = sqlx::query(
+        r#"SELECT kind, COUNT(*) as c, AVG(value) as avg_v, MIN(value) as min_v, MAX(value) as max_v
+           FROM sensor_samples WHERE created_at >= datetime('now', ?1) GROUP BY kind ORDER BY kind"#,
+    )
+    .bind(&modifier)
+    .fetch_all(pool)
+    .await
+    .context("failed to read sensor stats")?;
+    Ok(rows
+        .iter()
+        .map(|r| SensorStats {
+            kind: r.get("kind"),
+            count: r.get("c"),
+            avg: r.get("avg_v"),
+            min: r.get("min_v"),
+            max: r.get("max_v"),
+        })
+        .collect())
+}
+
+pub async fn insert_transaction_if_new(
+    pool: &DbPool,
+    sms_hash: &str,
+    amount: f64,
+    direction: &str,
+    merchant: Option<&str>,
+    balance: Option<f64>,
+    sender: Option<&str>,
+    raw: &str,
+) -> Result<bool> {
+    let res = sqlx::query(
+        r#"INSERT INTO transactions (sms_hash, amount, direction, merchant, balance, sender, raw)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(sms_hash) DO NOTHING"#,
+    )
+    .bind(sms_hash)
+    .bind(amount)
+    .bind(direction)
+    .bind(merchant)
+    .bind(balance)
+    .bind(sender)
+    .bind(raw)
+    .execute(pool)
+    .await
+    .context("failed to insert transaction")?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// (debit_total, credit_total, count) over the last `days`.
+pub async fn transaction_totals_since(pool: &DbPool, days: i64) -> Result<(f64, f64, i64)> {
+    let modifier = format!("-{} days", days.max(1));
+    let row = sqlx::query(
+        r#"SELECT
+             COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END), 0) as deb,
+             COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE 0 END), 0) as cred,
+             COUNT(*) as c
+           FROM transactions WHERE created_at >= datetime('now', ?1)"#,
+    )
+    .bind(&modifier)
+    .fetch_one(pool)
+    .await
+    .context("failed to read transaction totals")?;
+    Ok((row.get("deb"), row.get("cred"), row.get("c")))
+}
+
+#[derive(Debug, Clone)]
+pub struct RecurringMerchant {
+    pub merchant: String,
+    pub count: i64,
+    pub total_debit: f64,
+}
+
+pub async fn recurring_merchants(pool: &DbPool, days: i64, limit: i64) -> Result<Vec<RecurringMerchant>> {
+    let modifier = format!("-{} days", days.max(1));
+    let rows = sqlx::query(
+        r#"SELECT merchant, COUNT(*) as c, COALESCE(SUM(amount),0) as total
+           FROM transactions
+           WHERE direction='debit' AND merchant IS NOT NULL AND merchant != ''
+             AND created_at >= datetime('now', ?1)
+           GROUP BY merchant HAVING COUNT(*) >= 2 ORDER BY total DESC LIMIT ?2"#,
+    )
+    .bind(&modifier)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to read recurring merchants")?;
+    Ok(rows
+        .iter()
+        .map(|r| RecurringMerchant {
+            merchant: r.get("merchant"),
+            count: r.get("c"),
+            total_debit: r.get("total"),
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredTransaction {
+    pub amount: f64,
+    pub direction: String,
+    pub merchant: Option<String>,
+    pub balance: Option<f64>,
+    pub sender: Option<String>,
+}
+
+pub async fn recent_transactions(pool: &DbPool, limit: i64) -> Result<Vec<StoredTransaction>> {
+    let rows = sqlx::query(
+        "SELECT amount, direction, merchant, balance, sender FROM transactions ORDER BY id DESC LIMIT ?1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to list transactions")?;
+    Ok(rows
+        .iter()
+        .map(|r| StoredTransaction {
+            amount: r.get("amount"),
+            direction: r.get("direction"),
+            merchant: r.get("merchant"),
+            balance: r.get("balance"),
+            sender: r.get("sender"),
+        })
+        .collect())
+}
+
+pub async fn has_seen_inbox_hash(pool: &DbPool, content_hash: &str) -> Result<bool> {
+    let row = sqlx::query("SELECT content_hash FROM inbox_files WHERE content_hash=?1")
+        .bind(content_hash)
+        .fetch_optional(pool)
+        .await
+        .context("failed to check inbox hash")?;
+    Ok(row.is_some())
+}
+
+pub async fn mark_inbox_seen(pool: &DbPool, content_hash: &str, path: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO inbox_files (content_hash, path) VALUES (?1, ?2) ON CONFLICT(content_hash) DO NOTHING",
+    )
+    .bind(content_hash)
+    .bind(path)
+    .execute(pool)
+    .await
+    .context("failed to mark inbox file seen")?;
+    Ok(())
+}
+
+pub async fn event_counts_since(pool: &DbPool, days: i64) -> Result<Vec<(String, i64)>> {
+    let modifier = format!("-{} days", days.max(1));
+    let rows = sqlx::query(
+        "SELECT source, COUNT(*) as c FROM events WHERE created_at >= datetime('now', ?1) GROUP BY source ORDER BY c DESC",
+    )
+    .bind(&modifier)
+    .fetch_all(pool)
+    .await
+    .context("failed to count events by source")?;
+    Ok(rows.iter().map(|r| (r.get::<String, _>("source"), r.get::<i64, _>("c"))).collect())
+}
+
+pub async fn events_since(pool: &DbPool, days: i64, limit: i64) -> Result<Vec<StoredEvent>> {
+    let modifier = format!("-{} days", days.max(1));
+    let rows = sqlx::query(
+        r#"SELECT source, event_type, title, description, priority, url FROM events
+           WHERE created_at >= datetime('now', ?1) ORDER BY id DESC LIMIT ?2"#,
+    )
+    .bind(&modifier)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("failed to list events since")?;
+    Ok(rows
+        .iter()
+        .map(|row| StoredEvent {
+            source: row.get("source"),
+            event_type: row.get("event_type"),
+            title: row.get("title"),
+            description: row.get("description"),
+            priority: row.get("priority"),
+            url: row.get("url"),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

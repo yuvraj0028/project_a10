@@ -80,9 +80,41 @@ fn header_for(source: &str, event_type: &str) -> &'static str {
     match (source, event_type) {
         ("rss", "new_article") => "📰 New article",
         ("github", "new_release") => "🚀 New release",
+        ("github", "new_issue") => "🐛 New issue",
+        ("github", "new_pr") => "🔀 New pull request",
+        ("github", "ci_failure") => "🔴 CI failing",
         ("jobs", "new_job") => "💼 New job",
         ("health", t) if t.contains("recover") => "✅ Health recovered",
         ("health", _) => "⚠️ Health alert",
+        ("sentinel", "power_cut") => "🔌 Power cut",
+        ("sentinel", "power_restored") => "⚡ Power restored",
+        ("sentinel", "isp_down") => "📡 Internet down",
+        ("sentinel", "isp_up") => "🌐 Internet back",
+        ("sentinel", "new_lan_device") => "🏠 New device on LAN",
+        ("sentinel", t) if t.contains("smoke") => "🚨 Smoke alarm!",
+        ("sentinel", "battery_coach") => "🔋 Battery coach",
+        ("reminders", _) => "⏰ Reminder",
+        ("digest", "daily_digest") => "🌅 Daily digest",
+        ("weekly", _) => "📅 Weekly report",
+        ("weather", "forecast") => "🌤️ Weather heads-up",
+        ("weather", "air_quality") => "😷 Air quality",
+        ("registries", "new_version") => "📦 New version",
+        ("calendar", _) => "📅 Calendar",
+        ("uptime", "target_down") => "🔴 Service down",
+        ("uptime", "target_up") => "🟢 Service back up",
+        ("certs", _) => "🔐 Certificate expiring",
+        ("webwatch", "page_changed") => "🌐 Website changed",
+        ("inbox", "new_file") => "📥 New file",
+        ("sms", "new_sms") => "📱 SMS",
+        ("sms", "transaction") => "💸 Money",
+        ("sms", "subscription") => "🔁 Subscription",
+        ("location", "left_home") => "🚶 Left home",
+        ("location", "arrived_home") => "🏠 Arrived home",
+        ("sky", "iss_overhead") => "🛰️ ISS overhead soon",
+        ("sky", "earthquake") => "🌋 Earthquake",
+        ("plant", "plant_timelapse") => "🌱 Plant timelapse",
+        ("plant", "snapshot") => "📸 Plant snapshot",
+        ("noise", "loud_noise") => "🔊 Loud noise",
         _ => "🔔 New event",
     }
 }
@@ -164,7 +196,20 @@ pub const HELP_TEXT: &str = "👋 A10 Node — commands\n\n\
 📊 /status — node & worker status\n\
 🤖 /agents — worker details\n\
 📰 /digest — latest events\n\
+📅 /weekly — weekly report preview\n\
 💰 /cost — AI usage\n\
+⏰ /remind 30m <text> · /remind tomorrow 9am <text>\n\
+📋 /reminders — upcoming reminders\n\
+❌ /cancelreminder <id> — cancel a reminder\n\
+🔇 /mute <keyword|source:xxx> — silence matching alerts\n\
+📌 /pin <keyword|source:xxx> — boost matching alerts\n\
+🚀 /wake <name> — wake-on-LAN a target\n\
+🏠 /lan — devices seen on your LAN\n\
+🔌 /power — power/ISP history (7d)\n\
+💸 /spend — money tracker (7d/30d)\n\
+🎙️ Send a voice note or 📸 a photo — I'll act on it\n\
+🎤 /record start|stop — record & summarize audio\n\
+📸 /snapshot — plant camera snapshot now\n\
 ⏸️ /pause <worker> — pause a worker\n\
 ▶️ /resume <worker> — resume a worker\n\
 ❓ /help — this message";
@@ -222,6 +267,22 @@ pub fn source_emoji(source: &str) -> &'static str {
         "github" => "🚀",
         "jobs" => "💼",
         "health" => "🩺",
+        "sentinel" => "🏠",
+        "reminders" => "⏰",
+        "digest" => "🌅",
+        "weekly" => "📅",
+        "weather" => "🌤️",
+        "registries" => "📦",
+        "calendar" => "🗓️",
+        "uptime" => "📡",
+        "certs" => "🔐",
+        "webwatch" => "🌐",
+        "inbox" => "📥",
+        "sms" => "📱",
+        "location" => "📍",
+        "sky" => "🛰️",
+        "plant" => "🌱",
+        "noise" => "🔊",
         _ => "🔔",
     }
 }
@@ -308,6 +369,80 @@ pub fn format_digest(events: &[StoredEvent]) -> String {
         ));
     }
     lines.join("\n")
+}
+
+pub fn format_reminders(reminders: &[crate::storage::repositories::Reminder]) -> String {
+    if reminders.is_empty() {
+        return "⏰ Reminders\n\nNo upcoming reminders. Add one with /remind 30m <text>".to_string();
+    }
+    let mut lines = vec!["⏰ Upcoming reminders".to_string(), String::new()];
+    for r in reminders {
+        let due = crate::timeutil::parse_utc_ts(&r.due_at)
+            .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| r.due_at.clone());
+        lines.push(format!("• #{} {} — due {}", r.id, r.text, due));
+    }
+    lines.join("\n")
+}
+
+pub fn format_rules(rules: &[crate::storage::repositories::FeedbackRule], kind: &str) -> String {
+    let (title, icon) = if kind == "pin" { ("Pinned patterns", "📌") } else { ("Muted patterns", "🔇") };
+    if rules.is_empty() {
+        return format!("{icon} {title}\n\nNone. Add with /{kind} <keyword> or /{kind} source:<name>");
+    }
+    let mut lines = vec![format!("{icon} {title}"), String::new()];
+    for r in rules {
+        lines.push(format!("• {}:{}", r.match_type, r.pattern));
+    }
+    lines.join("\n")
+}
+
+pub fn format_lan(devices: &[crate::storage::repositories::LanDevice]) -> String {
+    if devices.is_empty() {
+        return "🏠 LAN devices\n\nNone seen yet (sentinel may be disabled).".to_string();
+    }
+    let mut lines = vec!["🏠 LAN devices".to_string(), String::new()];
+    for d in devices.iter().take(30) {
+        lines.push(format!("• {} — {} (first {}, last {})", d.ip, d.mac, short_ts(&d.first_seen), short_ts(&d.last_seen)));
+    }
+    lines.join("\n")
+}
+
+fn short_ts(s: &str) -> String {
+    crate::timeutil::parse_utc_ts(s)
+        .map(|d| d.format("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| s.to_string())
+}
+
+pub fn format_power(stats: &[crate::storage::repositories::SensorStats], new_lan: i64) -> String {
+    let find = |kind: &str| stats.iter().find(|s| s.kind == kind).map(|s| s.count).unwrap_or(0);
+    format!(
+        "🔌 Power & network (7d)\n\nPower cuts: {}\nPower restored: {}\nInternet down events: {}\nInternet back events: {}\nNew LAN devices: {}",
+        find("power_cut"),
+        find("power_restored"),
+        find("isp_down"),
+        find("isp_up"),
+        new_lan
+    )
+}
+
+pub fn format_spend(
+    totals7: (f64, f64, i64),
+    totals30: (f64, f64, i64),
+    recurring: &[crate::storage::repositories::RecurringMerchant],
+) -> String {
+    let money = |v: f64| format!("₹{}", humanize_number(v.round() as i64));
+    let mut out = format!(
+        "💸 Money tracker\n\nLast 7 days — spent {} · received {} ({} txns)\nLast 30 days — spent {} · received {} ({} txns)",
+        money(totals7.0), money(totals7.1), totals7.2, money(totals30.0), money(totals30.1), totals30.2
+    );
+    if !recurring.is_empty() {
+        out.push_str("\n\n🔁 Recurring debits (30d):");
+        for m in recurring.iter().take(8) {
+            out.push_str(&format!("\n• {} — {}× · {}", m.merchant, m.count, money(m.total_debit)));
+        }
+    }
+    out
 }
 
 pub fn format_cost(stats: &AiUsageStats) -> String {
@@ -442,6 +577,7 @@ mod tests {
             network_ok: true,
             mem_used_percent: Some(42),
             battery_percent: Some(79),
+            ..Default::default()
         };
         let status = format_status("a10", 0, Some(&health), &workers);
         assert!(status.contains("📊 A10 status"), "got:\n{status}");

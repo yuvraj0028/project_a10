@@ -8,6 +8,10 @@ pub struct HealthSnapshot {
     pub network_ok: bool,
     pub mem_used_percent: Option<u64>,
     pub battery_percent: Option<i64>,
+    #[serde(default)]
+    pub battery_plugged: Option<bool>,
+    #[serde(default)]
+    pub battery_status: Option<String>,
 }
 
 impl Default for HealthSnapshot {
@@ -18,6 +22,8 @@ impl Default for HealthSnapshot {
             network_ok: false,
             mem_used_percent: None,
             battery_percent: None,
+            battery_plugged: None,
+            battery_status: None,
         }
     }
 }

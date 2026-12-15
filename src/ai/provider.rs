@@ -24,4 +24,20 @@ pub trait AIProvider: Send + Sync {
             output_tokens: None,
         })
     }
+
+    /// Speech-to-text (Groq Whisper). Default: unsupported.
+    async fn transcribe(&self, _audio: &[u8], _file_name: &str) -> Result<String> {
+        anyhow::bail!("transcription not supported by this provider")
+    }
+
+    /// Vision analysis of an image (whiteboard-photo extraction etc.).
+    /// Default: unsupported — configure a vision-capable model.
+    async fn analyze_image(
+        &self,
+        _image: &[u8],
+        _mime: &str,
+        _prompt: &str,
+    ) -> Result<AnalysisResult> {
+        anyhow::bail!("vision not supported by this provider (set GROQ_VISION_MODEL)")
+    }
 }
