@@ -239,11 +239,14 @@ pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
     // (some devices fail the back-camera intent path). 30s per attempt.
     for attempt in 0..3 {
         let _ = tokio::fs::remove_file(&abs).await;
+        // Real usage: termux-camera-photo [-c camera-id] output-file
+        // (positional output, numeric ID: 0 = back, 1 = front). There is no -o.
         let mut command = tokio::process::Command::new("termux-camera-photo");
-        command.arg("-o").arg(&abs).kill_on_drop(true);
+        command.kill_on_drop(true);
         if attempt == 2 {
-            command.arg("-c").arg("front");
+            command.arg("-c").arg("1");
         }
+        command.arg(&abs);
         let attempt_result = tokio::time::timeout(
             Duration::from_secs(30),
             command.output(),
@@ -256,14 +259,28 @@ pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
             Ok(Err(e)) => {
                 last_err = format!("could not run termux-camera-photo: {e}");
             }
-            Ok(Ok(out)) if !out.status.success() => {
-                let snippet: String = String::from_utf8_lossy(&out.stderr).chars().take(300).collect();
-                last_err = format!("exit {} ({snippet})", out.status);
+            Ok(Ok(out)) => {
+                // Termux:API reports many failures as JSON on stdout (and can
+                // exit 0 while returning an "error" field) — surface both
+                // streams instead of masking them behind a bare exit status.
+                let stdout_text: String = String::from_utf8_lossy(&out.stdout).chars().take(300).collect();
+                let stderr_text: String = String::from_utf8_lossy(&out.stderr).chars().take(200).collect();
+                if !out.status.success() {
+                    last_err = format!(
+                        "exit {} (stdout: {} | stderr: {})",
+                        out.status,
+                        stdout_text.trim(),
+                        stderr_text.trim()
+                    );
+                } else if stdout_text.to_lowercase().contains("error") {
+                    last_err = format!("camera reported error: {}", stdout_text.trim());
+                } else {
+                    match validate_captured_file(&abs).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
             }
-            Ok(Ok(_)) => match validate_captured_file(&abs).await {
-                Ok(()) => return Ok(()),
-                Err(e) => last_err = e.to_string(),
-            },
         }
         tracing::warn!(attempt, error = %last_err, path = %abs.display(), "camera capture attempt failed");
         if attempt < 2 {

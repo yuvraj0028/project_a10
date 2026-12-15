@@ -967,7 +967,26 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
             let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
             let path = std::path::PathBuf::from(&ctx.plant_dir).join(format!("snapshot-{ts}.jpg"));
             match crate::device::capture_photo(&path).await {
-                Ok(()) => format!("📸 Snapshot saved: {}", path.display()),
+                Ok(()) => {
+                    // Send the picture itself (like /live), falling back to
+                    // the saved-path text if Telegram/file read fails.
+                    let saved_text = format!("📸 Snapshot saved: {}", path.display());
+                    match (&ctx.tg, tokio::fs::read(&path).await) {
+                        (Some(tg), Ok(bytes)) => {
+                            match tg
+                                .send_photo(chat_id, &bytes, &format!("snapshot-{ts}.jpg"), Some("📸 Snapshot"))
+                                .await
+                            {
+                                Ok(_) => saved_text,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "snapshot photo send failed");
+                                    format!("{saved_text} (photo send failed: {e})")
+                                }
+                            }
+                        }
+                        _ => saved_text,
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "snapshot capture failed");
                     format!("⚠️ Snapshot failed: {e}")
