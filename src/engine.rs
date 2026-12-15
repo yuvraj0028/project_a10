@@ -1204,6 +1204,30 @@ async fn prepare_transcription_bytes(path: &std::path::Path, original: &[u8]) ->
     (original.to_vec(), "recording.mp4".to_string())
 }
 
+/// Stop termux-microphone-record gracefully: SIGINT is what Ctrl+C does in
+/// a terminal and lets the recorder finalize the audio container. SIGKILL
+/// leaves an unplayable file (missing moov/header) that neither ffmpeg nor
+/// Whisper can use. Falls back to kill after 5s.
+async fn stop_recording_process(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::process::Command::new("kill")
+                .arg("-INT")
+                .arg(pid.to_string())
+                .output(),
+        )
+        .await;
+    }
+    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
 async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     let active = {
         let mut slot = ctx.recorder.lock().await;
@@ -1213,8 +1237,7 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
         return "ℹ️ Not recording. Send /record start first.".to_string();
     };
     let secs = active.started.elapsed().as_secs();
-    let _ = active.child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), active.child.wait()).await;
+    stop_recording_process(&mut active.child).await;
     // Small grace period for the encoder to flush.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -1232,6 +1255,17 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     // Whisper rejects raw .m4a uploads ("invalid file type"); transcode to
     // WAV via ffmpeg when available, else upload as .mp4 (same container).
     let (upload_bytes, upload_name) = prepare_transcription_bytes(&active.path, &bytes).await;
+    if upload_name == "recording.mp4" {
+        if let Some(brand) = crate::device::container_brand(&bytes) {
+            if brand.starts_with("3gp") {
+                return format!(
+                    "⚠️ Recording is AMR/3GP audio (brand {brand}), which Whisper rejects — and ffmpeg isn't available to convert it. Run: pkg install -y ffmpeg\nAudio kept at {} ({} KB).",
+                    active.path.display(),
+                    bytes.len() / 1024
+                );
+            }
+        }
+    }
     let transcript = match tokio::time::timeout(Duration::from_secs(120), ai.transcribe(&upload_bytes, &upload_name)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {

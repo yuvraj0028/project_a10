@@ -235,22 +235,23 @@ pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
     }
     let abs = absolute_path(path);
     let mut last_err = String::from("unknown error");
-    // Two attempts: the camera activity launch is flaky on a cold/locked
-    // device; a warm second shot often succeeds. 60s per attempt.
-    for attempt in 0..2 {
+    // Attempts: default camera, retry default (warm-up), then front camera
+    // (some devices fail the back-camera intent path). 30s per attempt.
+    for attempt in 0..3 {
         let _ = tokio::fs::remove_file(&abs).await;
+        let mut command = tokio::process::Command::new("termux-camera-photo");
+        command.arg("-o").arg(&abs).kill_on_drop(true);
+        if attempt == 2 {
+            command.arg("-c").arg("front");
+        }
         let attempt_result = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::process::Command::new("termux-camera-photo")
-                .arg("-o")
-                .arg(&abs)
-                .kill_on_drop(true)
-                .output(),
+            Duration::from_secs(30),
+            command.output(),
         )
         .await;
         match attempt_result {
             Err(_) => {
-                last_err = "timed out after 60s waiting for the camera".to_string();
+                last_err = "timed out after 30s waiting for the camera".to_string();
             }
             Ok(Err(e)) => {
                 last_err = format!("could not run termux-camera-photo: {e}");
@@ -265,11 +266,11 @@ pub async fn capture_photo(path: &std::path::Path) -> Result<()> {
             },
         }
         tracing::warn!(attempt, error = %last_err, path = %abs.display(), "camera capture attempt failed");
-        if attempt == 0 {
+        if attempt < 2 {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-    anyhow::bail!("termux-camera-photo failed after 2 attempts: {last_err} — {CAMERA_HINT}")
+    anyhow::bail!("termux-camera-photo failed: {last_err} — {CAMERA_HINT}")
 }
 
 /// The camera intent can "succeed" yet produce no file (locked screen /
@@ -512,6 +513,17 @@ pub fn parse_volumedetect_db(stderr: &str) -> Option<f64> {
     None
 }
 
+/// ISO-BMFF major brand from an MP4/3GP/M4A header (bytes 8..12), e.g.
+/// "3gp4" (AMR in 3GP — Whisper rejects), "M4A " / "mp42" (AAC — accepted
+/// as .mp4). None for non-ftyp data (wav/ogg/mp3-magic files).
+pub fn container_brand(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some(String::from_utf8_lossy(&bytes[8..12]).to_string())
+    } else {
+        None
+    }
+}
+
 /// ffmpeg args to transcode any audio file to 16 kHz mono WAV
 /// (the format Whisper endpoints accept most reliably; raw .m4a uploads
 /// get rejected with "invalid file type").
@@ -702,6 +714,21 @@ mod tests {
         assert!(is_home_wifi(Some("HomeNet"), Some("homenet")));
         assert!(!is_home_wifi(Some("Cafe"), Some("HomeNet")));
         assert!(!is_home_wifi(None, Some("HomeNet")));
+    }
+
+    #[test]
+    fn container_brand_cases() {
+        let mut m4a = vec![0u8; 4];
+        m4a.extend_from_slice(b"ftyp");
+        m4a.extend_from_slice(b"M4A ");
+        m4a.extend_from_slice(&[0u8; 8]);
+        assert_eq!(container_brand(&m4a).as_deref(), Some("M4A "));
+        let mut threegp = vec![0u8; 4];
+        threegp.extend_from_slice(b"ftyp");
+        threegp.extend_from_slice(b"3gp4");
+        assert_eq!(container_brand(&threegp).as_deref(), Some("3gp4"));
+        assert_eq!(container_brand(b"RIFF....WAVEfmt"), None);
+        assert_eq!(container_brand(b"short"), None);
     }
 
     #[test]
