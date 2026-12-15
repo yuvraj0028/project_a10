@@ -10,7 +10,9 @@ const GROQ_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_TRANSCRIBE_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 /// Vision model used when GROQ_VISION_MODEL is not set, so photo tools
 /// work on demand out of the box (override via env if your key lacks it).
-pub const DEFAULT_VISION_MODEL: &str = "meta-llama/llama-4-scout-17b-16e-instruct";
+/// (Llama-4 Scout/Maverick were deprecated by Groq in 2026; Qwen3.8-27B
+/// is the generally-available multimodal model.)
+pub const DEFAULT_VISION_MODEL: &str = "qwen/qwen3.8-27b";
 const SYSTEM_PROMPT: &str = "You are a concise technical analyst for a personal automation node. \
 Reply ONLY in exactly this format:\nCategory: <short category>\nRelevance: low|medium|high|critical\nSummary: <2-3 sentence summary, plain text>";
 const MAX_ATTEMPTS: u32 = 3;
@@ -242,7 +244,6 @@ impl AIProvider for GroqProvider {
         tools: &[Value],
     ) -> Result<ChatResponse> {
         let model = self.chat_model.clone().unwrap_or_else(|| self.model.clone());
-        self.wait_for_slot().await;
         let wire_messages: Vec<Value> = messages
             .iter()
             .map(|m| {
@@ -272,64 +273,98 @@ impl AIProvider for GroqProvider {
             "temperature": 0.3,
             "max_tokens": self.max_tokens.max(1024),
         });
-        let resp = self
-            .client
-            .post(GROQ_URL)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .context("groq chat request failed")?;
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
+        let mut last_error = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            self.wait_for_slot().await;
+            let resp = self
+                .client
+                .post(GROQ_URL)
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await
+                .context("groq chat request failed")?;
+            let status = resp.status();
+            let retry_after_hdr = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let body_text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let value: Value = serde_json::from_str(&body_text).context("chat response was not json")?;
+                return parse_chat_response(&value, &model);
+            }
             let snippet: String = body_text.chars().take(300).collect();
-            anyhow::bail!("groq chat failed status={status} body={snippet}");
+            last_error = format!("groq chat failed status={status} body={snippet}");
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_ATTEMPTS {
+                let delay = parse_retry_after(retry_after_hdr.as_deref(), &body_text);
+                tracing::warn!(attempt, retry_after_seconds = delay.as_secs(), "groq chat rate limited; retrying");
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            break;
         }
-        let value: Value = serde_json::from_str(&body_text).context("chat response was not json")?;
-        parse_chat_response(&value, &model)
+        anyhow::bail!("{last_error}")
     }
 
     async fn transcribe(&self, audio: &[u8], file_name: &str) -> Result<String> {
         if audio.is_empty() || audio.len() > 25 * 1024 * 1024 {
             anyhow::bail!("audio size out of range for transcription");
         }
-        self.wait_for_slot().await;
         let mime = mime_for_filename(file_name);
-        let part = reqwest::multipart::Part::bytes(audio.to_vec())
-            .file_name(file_name.to_string())
-            .mime_str(mime)
-            .context("invalid mime for transcription upload")?;
-        let form = reqwest::multipart::Form::new()
-            .part("file", part)
-            .text("model", self.whisper_model.clone())
-            .text("response_format", "json");
-        let resp = self
-            .client
-            .post(GROQ_TRANSCRIBE_URL)
-            .bearer_auth(&self.api_key)
-            .multipart(form)
-            .send()
-            .await
-            .context("groq transcription request failed")?;
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
+        let mut last_error = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            self.wait_for_slot().await;
+            // Multipart form is consumed by send(); rebuild per attempt.
+            let part = reqwest::multipart::Part::bytes(audio.to_vec())
+                .file_name(file_name.to_string())
+                .mime_str(mime)
+                .context("invalid mime for transcription upload")?;
+            let form = reqwest::multipart::Form::new()
+                .part("file", part)
+                .text("model", self.whisper_model.clone())
+                .text("response_format", "json");
+            let resp = self
+                .client
+                .post(GROQ_TRANSCRIBE_URL)
+                .bearer_auth(&self.api_key)
+                .multipart(form)
+                .send()
+                .await
+                .context("groq transcription request failed")?;
+            let status = resp.status();
+            let retry_after_hdr = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let body_text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let value: Value =
+                    serde_json::from_str(&body_text).context("transcription response was not json")?;
+                let text = value
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .context("transcription response missing text")?
+                    .trim()
+                    .to_string();
+                if text.is_empty() {
+                    anyhow::bail!("transcription returned empty text");
+                }
+                return Ok(text);
+            }
             let snippet: String = body_text.chars().take(300).collect();
-            anyhow::bail!("groq transcription failed status={status} body={snippet}");
+            last_error = format!("groq transcription failed status={status} body={snippet}");
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_ATTEMPTS {
+                let delay = parse_retry_after(retry_after_hdr.as_deref(), &body_text);
+                tracing::warn!(attempt, retry_after_seconds = delay.as_secs(), "groq transcription rate limited; retrying");
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            break;
         }
-        let value: Value =
-            serde_json::from_str(&body_text).context("transcription response was not json")?;
-        let text = value
-            .get("text")
-            .and_then(|t| t.as_str())
-            .context("transcription response missing text")?
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            anyhow::bail!("transcription returned empty text");
-        }
-        Ok(text)
+        anyhow::bail!("{last_error}")
     }
 
     async fn analyze_image(
@@ -341,7 +376,6 @@ impl AIProvider for GroqProvider {
         let Some(model) = self.vision_model.clone() else {
             anyhow::bail!("vision model not configured (set GROQ_VISION_MODEL)");
         };
-        self.wait_for_slot().await;
         let data_url = format!(
             "data:{};base64,{}",
             if mime.trim().is_empty() { "image/jpeg" } else { mime },
@@ -358,27 +392,43 @@ impl AIProvider for GroqProvider {
             "temperature": 0.2,
             "max_tokens": self.max_tokens,
         });
-        let resp = self
-            .client
-            .post(GROQ_URL)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .context("groq vision request failed")?;
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
+        let mut last_error = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            self.wait_for_slot().await;
+            let resp = self
+                .client
+                .post(GROQ_URL)
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await
+                .context("groq vision request failed")?;
+            let status = resp.status();
+            let retry_after_hdr = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let body_text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let value: Value = serde_json::from_str(&body_text).context("vision response was not json")?;
+                let mut result = parse_groq_response(&value)?;
+                if result.model == "unknown" {
+                    result.model = model.clone();
+                }
+                return Ok(result);
+            }
             let snippet: String = body_text.chars().take(300).collect();
-            anyhow::bail!("groq vision failed status={status} body={snippet}");
+            last_error = format!("groq vision failed status={status} body={snippet}");
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_ATTEMPTS {
+                let delay = parse_retry_after(retry_after_hdr.as_deref(), &body_text);
+                tracing::warn!(attempt, retry_after_seconds = delay.as_secs(), "groq vision rate limited; retrying");
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            break;
         }
-        let value: Value =
-            serde_json::from_str(&body_text).context("vision response was not json")?;
-        let mut result = parse_groq_response(&value)?;
-        if result.model == "unknown" {
-            result.model = model;
-        }
-        Ok(result)
+        anyhow::bail!("{last_error}")
     }
 }
 
@@ -500,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn vision_model_defaults_to_scout() {
+    fn vision_model_defaults_to_qwen38() {
         let p = GroqProvider::new("k".into(), "m".into(), 5, 64, 0).unwrap();
         assert_eq!(p.vision_model.as_deref(), Some(DEFAULT_VISION_MODEL));
         let p2 = GroqProvider::new("k".into(), "m".into(), 5, 64, 0).unwrap().with_vision_model(None);

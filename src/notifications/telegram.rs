@@ -5,11 +5,21 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelegramNotifier {
     client: Client,
     bot_token: String,
     pub auth: TelegramAuth,
+}
+
+// Manual Debug: the derived impl would print the bot token.
+impl std::fmt::Debug for TelegramNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramNotifier")
+            .field("bot_token", &"<redacted>")
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]

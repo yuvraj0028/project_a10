@@ -62,6 +62,7 @@ pub struct CommandCtx {
     pub local_offset_minutes: i32,
     pub inbox_dir: Option<String>,
     pub home_coords: Option<(f64, f64)>,
+    pub ai_max_calls_per_day: usize,
     pub chat_history: Arc<Mutex<HashMap<i64, Vec<crate::ai::provider::ChatMessage>>>>,
 }
 
@@ -378,6 +379,7 @@ impl Engine {
                 local_offset_minutes: self.config.local_utc_offset_minutes,
                 inbox_dir: self.config.inbox_dir.clone(),
                 home_coords: self.config.home_coords(),
+                ai_max_calls_per_day: self.config.groq_max_calls_per_day,
                 chat_history: Arc::new(Mutex::new(HashMap::new())),
             };
 
@@ -683,6 +685,19 @@ pub fn voice_to_command(transcript: &str) -> String {
 /// temp file (same pipeline as /record) when ffmpeg is available; otherwise
 /// upload the original (Telegram voice .ogg/opus is accepted natively).
 /// Temp files are always cleaned up.
+/// Daily AI budget gate for interactive paths (voice/photo/document/
+/// record/chat), which bypass the event processor's AiBudget.
+/// Returns Some(calls_today) when the cap is reached (0 = unlimited).
+pub(crate) async fn ai_budget_exceeded(db: &DbPool, ctx: &CommandCtx) -> Option<i64> {
+    if ctx.ai_max_calls_per_day == 0 {
+        return None;
+    }
+    match repositories::count_ai_calls_today(db).await {
+        Ok(today) if today as usize >= ctx.ai_max_calls_per_day => Some(today),
+        _ => None,
+    }
+}
+
 async fn prepare_voice_bytes(bytes: &[u8], file_name: &str, ctx: &CommandCtx) -> (Vec<u8>, String) {
     if !crate::device::command_exists("ffmpeg") {
         return (bytes.to_vec(), file_name.to_string());
@@ -721,6 +736,9 @@ async fn handle_voice(
     let Some(ai) = &ctx.ai else {
         return "🎙️ Voice note received, but AI is not configured (set GROQ_API_KEY to enable transcription).".into();
     };
+    if let Some(today) = ai_budget_exceeded(db, ctx).await {
+        return format!("🎙️ Voice note received, but the daily AI budget is exhausted ({today} calls today, resets tomorrow). Text commands like /status still work.");
+    }
     let (bytes, path) = match tg.download_file(&voice.file_id).await {
         Ok(v) => v,
         Err(e) => return format!("🎙️ I couldn't download that voice note: {e}"),
@@ -761,6 +779,9 @@ async fn handle_photo(
     let Some(ai) = &ctx.ai else {
         return "📸 Photo received, but AI is not configured (set GROQ_API_KEY + GROQ_VISION_MODEL).".into();
     };
+    if let Some(today) = ai_budget_exceeded(db, ctx).await {
+        return format!("📸 Photo received, but the daily AI budget is exhausted ({today} calls today, resets tomorrow).");
+    }
     let Some(photo) = largest_photo(photos) else {
         return "📸 I couldn't read that photo.".into();
     };
@@ -774,7 +795,7 @@ Then list any tasks/action items, each on its own line starting with '- '. Reply
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             return format!(
-                "📸 Vision analysis failed: {e}\n\nHint: the default vision model may not be available on this Groq key — set GROQ_VISION_MODEL to a vision-capable model (e.g. meta-llama/llama-4-scout-17b-16e-instruct)."
+                "📸 Vision analysis failed: {e}\n\nHint: the default vision model may not be available on this Groq key — set GROQ_VISION_MODEL to a vision-capable model (e.g. qwen/qwen3.8-27b)."
             )
         }
         Err(_) => return "📸 Vision analysis timed out.".into(),
@@ -838,7 +859,8 @@ async fn handle_document(
     }
     let text = String::from_utf8_lossy(&bytes).to_string();
     let capped: String = text.chars().take(6000).collect();
-    if let Some(ai) = &ctx.ai {
+    let ai_allowed = ctx.ai.is_some() && ai_budget_exceeded(db, ctx).await.is_none();
+    if let (Some(ai), true) = (&ctx.ai, ai_allowed) {
         match ai.analyze(&format!("Summarize this document in 3-5 sentences, plain text:\n{capped}")).await {
             Ok(summary) => {
                 let _ = repositories::record_ai_usage(db, "groq", "unknown", None, None).await;
@@ -1373,6 +1395,13 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
             bytes.len() / 1024
         );
     };
+    if let Some(today) = ai_budget_exceeded(db, ctx).await {
+        return format!(
+            "🎙️ Recording stopped ({secs}s) and saved to {} ({} KB). Daily AI budget exhausted ({today} calls) — transcription skipped; the audio file is kept.",
+            active.path.display(),
+            bytes.len() / 1024
+        );
+    }
     // Whisper rejects raw .m4a/AMR uploads ("invalid file type"); transcode
     // to WAV via ffmpeg and surface ffmpeg's own error on failure.
     let (upload_bytes, upload_name) = match prepare_transcription_bytes(&active.path).await {
@@ -1400,12 +1429,16 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     };
     let _ = tokio::fs::remove_file(&active.path).await; // privacy: delete after transcription
     let capped_transcript: String = transcript.chars().take(6000).collect();
-    let summary = match ai.analyze_detailed(&format!("Summarize these meeting/class notes. Give a 3-5 sentence summary, then 'Action items:' with one '- ...' line per item. Plain text:\n{capped_transcript}")).await {
-        Ok(r) => {
-            let _ = repositories::record_ai_usage(db, &r.provider, &r.model, r.input_tokens, r.output_tokens).await;
-            crate::events::processor::parse_ai_output(&r.text).summary
+    let summary = if ai_budget_exceeded(db, ctx).await.is_some() {
+        "(summary skipped — daily AI budget reached)".to_string()
+    } else {
+        match ai.analyze_detailed(&format!("Summarize these meeting/class notes. Give a 3-5 sentence summary, then 'Action items:' with one '- ...' line per item. Plain text:\n{capped_transcript}")).await {
+            Ok(r) => {
+                let _ = repositories::record_ai_usage(db, &r.provider, &r.model, r.input_tokens, r.output_tokens).await;
+                crate::events::processor::parse_ai_output(&r.text).summary
+            }
+            Err(e) => format!("(summary failed: {e})"),
         }
-        Err(e) => format!("(summary failed: {e})"),
     };
     let summary_capped: String = summary.chars().take(500).collect();
     let transcript_preview: String = transcript.chars().take(500).collect();

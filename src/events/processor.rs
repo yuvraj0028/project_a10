@@ -60,6 +60,9 @@ pub fn needs_ai(event: &Event, ai_enabled: bool) -> bool {
         "rss" => desc_len >= 80 || event.priority == Priority::High || event.priority == Priority::Critical,
         "github" => event.priority != Priority::Low,
         "jobs" => event.priority != Priority::Low,
+        // Self-generated operational notices: never spend AI tokens on them.
+        "reminders" | "digest" | "weekly" => false,
+        "health" => event.priority == Priority::Critical,
         _ => event.priority == Priority::High || event.priority == Priority::Critical,
     }
 }
@@ -285,6 +288,11 @@ mod tests {
         assert!(!needs_ai(&ev("rss", &"x".repeat(100), Priority::Low), false));
         assert!(!needs_ai(&ev("other", "short", Priority::Low), true));
         assert!(needs_ai(&ev("github", "d", Priority::Medium), true));
+        // Operational notices never spend AI, even at High priority.
+        assert!(!needs_ai(&ev("reminders", "call bank", Priority::High), true));
+        assert!(!needs_ai(&ev("digest", "daily", Priority::High), true));
+        assert!(needs_ai(&ev("health", "db down", Priority::Critical), true));
+        assert!(!needs_ai(&ev("health", "net down", Priority::High), true));
     }
 
     #[test]

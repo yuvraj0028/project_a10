@@ -178,11 +178,20 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, db: DbPool) {
     let _ = stream.flush().await;
 }
 
+/// True when the bind address is loopback-only (127.0.0.1 / localhost / ::1).
+pub fn is_loopback_bind(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
 pub fn spawn_dashboard(
     addr: String,
     db: DbPool,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>> {
+    if !is_loopback_bind(&addr) {
+        tracing::warn!(addr = %addr, "dashboard bound beyond loopback WITHOUT authentication — anyone on the network can view it (including /stream)");
+    }
     let listener = std::net::TcpListener::bind(&addr).with_context(|| format!("bind dashboard {addr}"))?;
     listener.set_nonblocking(true).ok();
     let std_listener = listener;
@@ -235,5 +244,10 @@ mod tests {
         assert!(html.contains("31°C rain"));
         assert!(html.contains("Pending reminders: 3"));
         assert!(html.contains("/stream"));
+        assert!(is_loopback_bind("127.0.0.1:8080"));
+        assert!(is_loopback_bind("localhost:8080"));
+        assert!(is_loopback_bind("[::1]:8080"));
+        assert!(!is_loopback_bind("0.0.0.0:8080"));
+        assert!(!is_loopback_bind("192.168.1.42:8080"));
     }
 }

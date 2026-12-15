@@ -343,42 +343,38 @@ pub async fn recent_events(pool: &DbPool, limit: i64) -> Result<Vec<StoredEvent>
         .collect())
 }
 
-/// LIKE search over title+description (empty query = latest, optionally
-/// filtered by source). Used by the chatbot's search_events tool.
+/// Keyword search over events with ranked results: title matches weigh
+/// 3x description matches, an exact-phrase title hit gets a bonus, and
+/// recency breaks ties. Candidates are the newest 500 events (optionally
+/// source-filtered) — ample for this node's corpus, and scoring happens
+/// in-process without any embedding/vector infrastructure.
 pub async fn search_events(
     pool: &DbPool,
     query: &str,
     source: Option<&str>,
     limit: i64,
 ) -> Result<Vec<StoredEvent>> {
-    let pattern = format!("%{}%", query.trim());
     let rows = match source.filter(|s| !s.trim().is_empty()) {
         Some(src) => {
             sqlx::query(
                 r#"SELECT source, event_type, title, description, priority, url FROM events
-                   WHERE (title LIKE ?1 OR description LIKE ?1) AND source = ?2
-                   ORDER BY id DESC LIMIT ?3"#,
+                   WHERE source = ?1 ORDER BY id DESC LIMIT 500"#,
             )
-            .bind(&pattern)
             .bind(src)
-            .bind(limit)
             .fetch_all(pool)
             .await
         }
         None => {
             sqlx::query(
                 r#"SELECT source, event_type, title, description, priority, url FROM events
-                   WHERE (title LIKE ?1 OR description LIKE ?1)
-                   ORDER BY id DESC LIMIT ?2"#,
+                   ORDER BY id DESC LIMIT 500"#,
             )
-            .bind(&pattern)
-            .bind(limit)
             .fetch_all(pool)
             .await
         }
     }
     .context("failed to search events")?;
-    Ok(rows
+    let candidates: Vec<StoredEvent> = rows
         .iter()
         .map(|row| StoredEvent {
             source: row.get("source"),
@@ -388,7 +384,41 @@ pub async fn search_events(
             priority: row.get("priority"),
             url: row.get("url"),
         })
-        .collect())
+        .collect();
+    Ok(rank_events(&candidates, query, limit.max(0) as usize))
+}
+
+/// Pure ranking over events already ordered newest-first (stable sort
+/// keeps recency as the tiebreaker). Empty query = newest first.
+pub fn rank_events(events: &[StoredEvent], query: &str, limit: usize) -> Vec<StoredEvent> {
+    let tokens: Vec<String> = query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(|s| s.to_string())
+        .collect();
+    if tokens.is_empty() {
+        return events.iter().take(limit).cloned().collect();
+    }
+    let phrase = query.trim().to_lowercase();
+    let mut scored: Vec<(i64, StoredEvent)> = Vec::new();
+    for ev in events {
+        let title_l = ev.title.to_lowercase();
+        let desc_l = ev.description.to_lowercase();
+        let mut score: i64 = 0;
+        for tok in &tokens {
+            score += 3 * title_l.matches(tok).count() as i64;
+            score += desc_l.matches(tok).count() as i64;
+        }
+        if phrase.len() > 2 && title_l.contains(&phrase) {
+            score += 5;
+        }
+        if score > 0 {
+            scored.push((score, ev.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().take(limit).map(|(_, ev)| ev).collect()
 }
 
 pub async fn count_pending_notifications(pool: &DbPool) -> Result<i64> {
@@ -947,6 +977,29 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn rank_events_prefers_title_matches() {
+        let mk = |title: &str, desc: &str| StoredEvent {
+            source: "rss".into(),
+            event_type: "t".into(),
+            title: title.into(),
+            description: desc.into(),
+            priority: "low".into(),
+            url: None,
+        };
+        // Newest-first input: desc-only match is newer, title match must win.
+        let events = vec![
+            mk("Weekly digest", "rust mentioned once here"),
+            mk("Rust 1.85 released", "compiler news"),
+            mk("Unrelated", "nothing relevant"),
+        ];
+        let ranked = rank_events(&events, "rust", 10);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].title, "Rust 1.85 released");
+        assert_eq!(rank_events(&events, "", 2).len(), 2);
+        assert!(rank_events(&events, "zzzznomatch", 10).is_empty());
     }
 
     #[tokio::test]
