@@ -12,7 +12,7 @@
 use crate::agents::digest::build_daily_text;
 use crate::agents::inbox::resolve_dir;
 use crate::agents::reminders::parse_remind_args;
-use crate::ai::provider::{ChatMessage, ToolCall};
+use crate::ai::provider::ChatMessage;
 use crate::engine::{parse_rule_arg, set_worker_enabled, CommandCtx};
 use crate::models::agent::AgentInfo;
 use crate::notifications::format;
@@ -22,10 +22,7 @@ use crate::storage::sqlite::DbPool;
 use crate::timeutil;
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::time::Duration;
 
 pub const MAX_HISTORY_PAIRS: usize = 6;
@@ -324,7 +321,6 @@ struct ToolEnv<'a> {
     db: &'a DbPool,
     state: &'a SharedAgentState,
     ctx: &'a CommandCtx,
-    chat_id: i64,
     node_name: &'a str,
 }
 
@@ -613,7 +609,7 @@ pub async fn handle_chat_question(
     messages.extend(history);
     messages.push(ChatMessage::user(question.to_string()));
 
-    let env = ToolEnv { db, state, ctx, chat_id, node_name };
+    let env = ToolEnv { db, state, ctx, node_name };
     let mut pending_photo: Option<(Vec<u8>, String)> = None;
     let mut tool_notes: Vec<String> = Vec::new();
     let mut final_text: Option<String> = None;
@@ -671,9 +667,12 @@ pub async fn handle_chat_question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::provider::{AIProvider, ChatResponse};
+    use crate::ai::provider::{AIProvider, ChatResponse, ToolCall};
     use anyhow::Result;
     use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     #[test]
     fn tool_definitions_cover_core_tools() {
