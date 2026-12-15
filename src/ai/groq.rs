@@ -1,4 +1,4 @@
-use crate::ai::provider::{AIProvider, AnalysisResult};
+use crate::ai::provider::{AIProvider, AnalysisResult, ChatMessage, ChatResponse, ToolCall};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
@@ -20,6 +20,7 @@ pub struct GroqProvider {
     pub model: String,
     pub whisper_model: String,
     pub vision_model: Option<String>,
+    pub chat_model: Option<String>,
     pub max_tokens: u32,
     min_interval: Duration,
     last_call: std::sync::Arc<Mutex<Option<Instant>>>,
@@ -54,6 +55,7 @@ impl GroqProvider {
             model,
             whisper_model: "whisper-large-v3-turbo".to_string(),
             vision_model: None,
+            chat_model: None,
             max_tokens: max_tokens.max(64),
             min_interval: Duration::from_millis(min_interval_ms),
             last_call: std::sync::Arc::new(Mutex::new(None)),
@@ -67,6 +69,11 @@ impl GroqProvider {
 
     pub fn with_vision_model(mut self, model: Option<String>) -> Self {
         self.vision_model = model;
+        self
+    }
+
+    pub fn with_chat_model(mut self, model: Option<String>) -> Self {
+        self.chat_model = model;
         self
     }
 
@@ -222,6 +229,60 @@ impl AIProvider for GroqProvider {
         anyhow::bail!("{last_error}")
     }
 
+    async fn chat_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+    ) -> Result<ChatResponse> {
+        let model = self.chat_model.clone().unwrap_or_else(|| self.model.clone());
+        self.wait_for_slot().await;
+        let wire_messages: Vec<Value> = messages
+            .iter()
+            .map(|m| {
+                let mut obj = json!({"role": m.role, "content": m.content});
+                if let Some(id) = &m.tool_call_id {
+                    obj["tool_call_id"] = json!(id);
+                }
+                if !m.tool_calls.is_empty() {
+                    obj["tool_calls"] = json!(m
+                        .tool_calls
+                        .iter()
+                        .map(|c| json!({
+                            "id": c.id,
+                            "type": "function",
+                            "function": {"name": c.name, "arguments": c.arguments}
+                        }))
+                        .collect::<Vec<_>>());
+                }
+                obj
+            })
+            .collect();
+        let payload = json!({
+            "model": model,
+            "messages": wire_messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0.3,
+            "max_tokens": self.max_tokens.max(1024),
+        });
+        let resp = self
+            .client
+            .post(GROQ_URL)
+            .bearer_auth(&self.api_key)
+            .json(&payload)
+            .send()
+            .await
+            .context("groq chat request failed")?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = body_text.chars().take(300).collect();
+            anyhow::bail!("groq chat failed status={status} body={snippet}");
+        }
+        let value: Value = serde_json::from_str(&body_text).context("chat response was not json")?;
+        parse_chat_response(&value, &model)
+    }
+
     async fn transcribe(&self, audio: &[u8], file_name: &str) -> Result<String> {
         if audio.is_empty() || audio.len() > 25 * 1024 * 1024 {
             anyhow::bail!("audio size out of range for transcription");
@@ -314,6 +375,57 @@ impl AIProvider for GroqProvider {
     }
 }
 
+/// Parse a chat-completions response into text and/or tool calls.
+pub fn parse_chat_response(body: &Value, fallback_model: &str) -> Result<ChatResponse> {
+    let message = body
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .context("chat response missing choices[0].message")?;
+    let text = message
+        .get("content")
+        .and_then(|c| c.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
+        for call in calls {
+            let name = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            tool_calls.push(ToolCall {
+                id: call.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
+                name,
+                arguments: call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|a| a.as_str())
+                    .unwrap_or("{}")
+                    .to_string(),
+            });
+        }
+    }
+    let usage = body.get("usage");
+    Ok(ChatResponse {
+        text,
+        tool_calls,
+        provider: "groq".to_string(),
+        model: body
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or(fallback_model)
+            .to_string(),
+        input_tokens: usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_i64()),
+        output_tokens: usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_i64()),
+    })
+}
+
 pub fn mime_for_filename(name: &str) -> &'static str {
     let lower = name.to_lowercase();
     if lower.ends_with(".ogg") || lower.ends_with(".oga") {
@@ -354,6 +466,30 @@ mod tests {
     fn rejects_missing_content() {
         let body = json!({"choices": []});
         assert!(parse_groq_response(&body).is_err());
+    }
+
+    #[test]
+    fn parses_chat_response_with_tools() {
+        let body = json!({
+            "model": "openai/gpt-oss-20b",
+            "choices": [{"message": {"content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "search_events", "arguments": "{\"query\":\"rust\"}"}}
+            ]}}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 12}
+        });
+        let r = parse_chat_response(&body, "fallback").unwrap();
+        assert_eq!(r.model, "openai/gpt-oss-20b");
+        assert_eq!(r.text, None);
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].name, "search_events");
+        assert!(r.tool_calls[0].arguments.contains("rust"));
+        assert_eq!(r.input_tokens, Some(30));
+
+        let plain = json!({"choices": [{"message": {"content": "  hello there  "}}]});
+        let r2 = parse_chat_response(&plain, "fb-model").unwrap();
+        assert_eq!(r2.text.as_deref(), Some("hello there"));
+        assert!(r2.tool_calls.is_empty());
+        assert_eq!(r2.model, "fb-model");
     }
 
     #[test]

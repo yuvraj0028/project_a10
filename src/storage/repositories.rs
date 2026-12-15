@@ -343,6 +343,54 @@ pub async fn recent_events(pool: &DbPool, limit: i64) -> Result<Vec<StoredEvent>
         .collect())
 }
 
+/// LIKE search over title+description (empty query = latest, optionally
+/// filtered by source). Used by the chatbot's search_events tool.
+pub async fn search_events(
+    pool: &DbPool,
+    query: &str,
+    source: Option<&str>,
+    limit: i64,
+) -> Result<Vec<StoredEvent>> {
+    let pattern = format!("%{}%", query.trim());
+    let rows = match source.filter(|s| !s.trim().is_empty()) {
+        Some(src) => {
+            sqlx::query(
+                r#"SELECT source, event_type, title, description, priority, url FROM events
+                   WHERE (title LIKE ?1 OR description LIKE ?1) AND source = ?2
+                   ORDER BY id DESC LIMIT ?3"#,
+            )
+            .bind(&pattern)
+            .bind(src)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+        }
+        None => {
+            sqlx::query(
+                r#"SELECT source, event_type, title, description, priority, url FROM events
+                   WHERE (title LIKE ?1 OR description LIKE ?1)
+                   ORDER BY id DESC LIMIT ?2"#,
+            )
+            .bind(&pattern)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+        }
+    }
+    .context("failed to search events")?;
+    Ok(rows
+        .iter()
+        .map(|row| StoredEvent {
+            source: row.get("source"),
+            event_type: row.get("event_type"),
+            title: row.get("title"),
+            description: row.get("description"),
+            priority: row.get("priority"),
+            url: row.get("url"),
+        })
+        .collect())
+}
+
 pub async fn count_pending_notifications(pool: &DbPool) -> Result<i64> {
     let row = sqlx::query("SELECT COUNT(*) as c FROM notifications WHERE status='pending'")
         .fetch_one(pool)
@@ -869,6 +917,32 @@ mod tests {
         assert_eq!(recurring[0].merchant, "AMAZON");
         assert_eq!(recurring[0].count, 2);
 
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn search_events_by_keyword_and_source() {
+        let path: PathBuf = std::env::temp_dir().join(format!("a10-search-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pool = sqlite::connect(&path).await.unwrap();
+        sqlite::migrate(&pool).await.unwrap();
+        for (src, title, desc, hash) in [
+            ("rss", "Rust 1.85 released", "compiler news", "s1"),
+            ("github", "o/r released v2", "rust inside", "s2"),
+            ("rss", "Go generics", "golang news", "s3"),
+        ] {
+            let ev = Event::new(src, "t", title, desc, Priority::Low, hash);
+            insert_event_if_new(&pool, &NewEvent::from(&ev)).await.unwrap();
+        }
+        let hits = search_events(&pool, "rust", None, 10).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        let rss_only = search_events(&pool, "rust", Some("rss"), 10).await.unwrap();
+        assert_eq!(rss_only.len(), 1);
+        assert_eq!(rss_only[0].title, "Rust 1.85 released");
+        assert_eq!(search_events(&pool, "", None, 10).await.unwrap().len(), 3);
         drop(pool);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

@@ -208,6 +208,7 @@ pub const HELP_TEXT: &str = "👋 A10 commands\n\n\
 🔌 /power — power/ISP history\n\
 💸 /spend — money tracker\n\n\
 🎙️ Send a voice note — I'll run it as a command\n\
+💬 /chat <question> — or just ask in plain English\n\
 📸 Send a photo — extracts text & tasks\n\
 🎤 /record start | stop\n\
 📸 /snapshot — camera photo now\n\

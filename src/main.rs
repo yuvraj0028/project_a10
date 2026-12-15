@@ -1,5 +1,6 @@
 mod agents;
 mod ai;
+mod chat;
 mod config;
 mod dashboard;
 mod device;

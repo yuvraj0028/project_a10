@@ -60,6 +60,8 @@ pub struct CommandCtx {
     pub plant_dir: String,
     pub wol_targets: Vec<String>,
     pub local_offset_minutes: i32,
+    pub inbox_dir: Option<String>,
+    pub chat_history: Arc<Mutex<HashMap<i64, Vec<crate::ai::provider::ChatMessage>>>>,
 }
 
 impl Engine {
@@ -234,7 +236,8 @@ impl Engine {
                         );
                         let provider: Arc<dyn AIProvider> = Arc::new(
                             p.with_whisper_model(self.config.groq_whisper_model.clone())
-                                .with_vision_model(self.config.groq_vision_model.clone()),
+                                .with_vision_model(self.config.groq_vision_model.clone())
+                                .with_chat_model(self.config.groq_chat_model.clone()),
                         );
                         ai_provider_shared = Some(provider.clone());
                         Some(Arc::new(crate::events::processor::AiBudget::new(
@@ -372,6 +375,8 @@ impl Engine {
                 plant_dir: self.config.plant_dir.clone(),
                 wol_targets: self.config.wol_targets.clone(),
                 local_offset_minutes: self.config.local_utc_offset_minutes,
+                inbox_dir: self.config.inbox_dir.clone(),
+                chat_history: Arc::new(Mutex::new(HashMap::new())),
             };
 
             handles.push(tokio::spawn(run_telegram_command_loop(
@@ -691,7 +696,8 @@ async fn handle_voice(
     };
     let cmd = voice_to_command(&transcript);
     if cmd == transcript.trim() && !cmd.starts_with('/') {
-        return format!("🎙️ Heard: \"{transcript}\"\n\nI didn't recognize a command in that. Try: \"pause jobs\", \"remind me tomorrow 9am …\", \"status\", or send /help.");
+        let answer = crate::chat::handle_chat_question(&transcript, chat_id, node_name, db, state, ctx).await;
+        return format!("🎙️ Heard: \"{transcript}\"\n\n{answer}");
     }
     let inner = handle_command_ctx(&cmd, node_name, db, state, ctx, chat_id).await;
     format!("🎙️ Heard: \"{transcript}\"\n\n{inner}")
@@ -796,7 +802,7 @@ async fn handle_document(
     format!("📄 {name} ({} KB) — preview:\n\n{}", bytes.len() / 1024, capped.chars().take(600).collect::<String>())
 }
 
-fn parse_rule_arg(rest: &str) -> Option<(String, String)> {
+pub(crate) fn parse_rule_arg(rest: &str) -> Option<(String, String)> {
     let rest = rest.trim();
     if rest.is_empty() {
         return None;
@@ -963,6 +969,13 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
             }
             out
         }
+        "/chat" | "/ask" => {
+            if rest.is_empty() {
+                "💬 Ask me anything in plain English — e.g. \"what's new today?\", \"search my files for invoice\", \"remind me tomorrow 9am to call the bank\". You can also just type without a slash.".to_string()
+            } else {
+                crate::chat::handle_chat_question(&rest, chat_id, node_name, db, state, ctx).await
+            }
+        }
         "/snapshot" => {
             let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
             let path = std::path::PathBuf::from(&ctx.plant_dir).join(format!("snapshot-{ts}.jpg"));
@@ -1111,7 +1124,13 @@ async fn handle_command_ctx(text: &str, node_name: &str, db: &DbPool, state: &Sh
             };
             set_worker_enabled(state, db, name, true).await
         }
-        _ => "❓ Unknown command. Send /help to see what's available.".to_string(),
+        _ => {
+            if cmd.starts_with('/') {
+                "❓ Unknown command. Send /help to see what's available — or just ask me in plain English.".to_string()
+            } else {
+                crate::chat::handle_chat_question(text.trim(), chat_id, node_name, db, state, ctx).await
+            }
+        }
     }
 }
 
@@ -1315,7 +1334,7 @@ async fn stop_recording(ctx: &CommandCtx, db: &DbPool) -> String {
     )
 }
 
-async fn set_worker_enabled(state: &SharedAgentState, db: &DbPool, name: &str, enabled: bool) -> String {
+pub(crate) async fn set_worker_enabled(state: &SharedAgentState, db: &DbPool, name: &str, enabled: bool) -> String {
     let mut map = state.lock().await;
     let Some(info) = map.get_mut(name) else {
         return format!("❓ Unknown worker: {name}. Send /agents to list workers.");

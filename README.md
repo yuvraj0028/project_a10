@@ -43,7 +43,7 @@ Cross-cutting behaviour:
 
 - **Event pipeline** — validate → dedupe (`content_hash`) → persist → optional AI → notify. Duplicates never re-alert or re-spend AI tokens, even across restarts.
 - **Rule-gated AI** — Groq is called only for events worth analyzing (e.g. articles with enough body, non-low priority releases/jobs). Output is structured (`Category` / `Relevance` / `Summary`); relevance can adjust priority. Any AI failure falls back to the plain notification. Token usage is recorded (`/cost`).
-- **Telegram control plane** — long-polling (no public inbound port on the phone), authorized-user guard (numeric IDs and/or usernames), notification dispatcher with persisted retry. Beyond text commands it accepts **voice notes** (Whisper → command interpretation), **photos** (vision extraction → reminders), and **text documents** (summarized).
+- **Telegram control plane** — long-polling (no public inbound port on the phone), authorized-user guard (numeric IDs and/or usernames), notification dispatcher with persisted retry. Beyond text commands it accepts **voice notes** (Whisper → command interpretation), **photos** (vision extraction → reminders), and **text documents** (summarized). It also has a **plain-English chatbot** (`/chat`, or just ask without a slash — by text or voice): tool-calling over the node's own data (events search, status, reminders, spend, LAN, weather), file Q&A over your downloads/notes/photos folders (path-confined, PDF via pdftotext), and actions (create reminders, pause/resume, mute/pin, Wake-on-LAN, camera snapshot), with per-chat conversation history. Needs a tool-capable chat model (`GROQ_CHAT_MODEL=openai/gpt-oss-20b`).
 - **Reliability** — scheduler overlap guard + exponential backoff, restart-safe cursors (`worker_state`), startup recovery (stale-state reset, pending-notification replay, SQLite integrity check), retention pruning, online DB backups.
 - **Supervision** — `scripts/run-a10.sh` restarts the node with backoff; a Termux:Boot hook starts it after reboot. Android can kill Termux at any time, so the design assumes the process *will* die and must recover cleanly.
 
@@ -145,6 +145,7 @@ for the annotated list). Essentials:
 | `/digest` | Latest recorded events |
 | `/weekly` | Weekly report preview (events, AI, power/ISP/noise/money) |
 | `/cost` | AI usage totals (calls, tokens, last model) |
+| `/chat <question>` (or just ask in plain English) | Chatbot with function calling: answers from live node data + your files, can act (reminders, pause/resume, wake, snapshot) |
 | `/remind 30m <text>`, `/remind tomorrow 9am <text>` | Set a reminder (also: `in 45 minutes…`, explicit dates) |
 | `/reminders`, `/cancelreminder <id>` | List / cancel reminders |
 | `/mute <keyword\|source:name>`, `/pin …` (+ `/unmute`, `/unpin`, `/mutes`, `/pins`) | Feedback learning: silence or boost matching alerts |
